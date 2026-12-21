@@ -1,0 +1,48 @@
+{
+  "pluginAlias": "LocalAlexaRelay",
+  "pluginType": "platform",
+  "singular": true,
+  "headerDisplay": "Connect a local Matter bridge to Alexa. Start with one device. Nothing is exposed unless selected. For HomeKit-only devices, configure an automation relay instead.",
+  "schema": {
+    "type": "object",
+    "properties": {
+      "name": {"title": "Name", "type": "string", "default": "Local Alexa Relay"},
+      "pollSeconds": {"title": "Refresh interval (seconds)", "type": "integer", "minimum": 5, "maximum": 120, "default": 10},
+      "sources": {
+        "title": "Local Homebridge sources",
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "id": {"title": "Stable source ID", "type": "string", "required": true, "pattern": "^[A-Za-z0-9_-]{1,48}$"},
+            "port": {"title": "Local HAP port", "type": "integer", "minimum": 1, "maximum": 65535, "required": true},
+            "pin": {"title": "Homebridge pairing PIN", "type": "string", "pattern": "^[0-9]{3}-[0-9]{2}-[0-9]{3}$", "required": true},
+            "devices": {
+              "title": "Selected devices (see logs for IDs and names)",
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "deviceId": {"title": "Device ID (aid.service IID)", "type": "string", "pattern": "^[0-9]+\\.[0-9]+$", "required": true},
+                  "expectedName": {"title": "Exact original name", "type": "string", "required": true},
+                  "name": {"title": "Alexa name (optional)", "type": "string"}
+                }
+              }
+            }
+          }
+        }
+      },
+      "relays": {
+        "title": "Apple Home automation relays",
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "id": {"title": "Stable relay ID", "type": "string", "pattern": "^[A-Za-z0-9_-]{1,48}$", "required": true},
+            "name": {"title": "Relay name", "type": "string", "required": true}
+          }
+        }
+      }
+    }
+  }
+}
