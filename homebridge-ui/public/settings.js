@@ -11,7 +11,7 @@
     const b = el('button', text, 'btn btn-outline-danger btn-sm');
     b.type = 'button'; b.addEventListener('click', fn); return b;
   };
-  let blocks, config, items = [], shown = [], scanned = false, busy = false;
+  let blocks, config, items = [], candidates = [], shown = [], scanned = false, busy = false;
   let queue = Promise.resolve(), revision = 0;
   function change() {
     const snapshot = JSON.parse(JSON.stringify(blocks));
@@ -35,7 +35,7 @@
     $('device').append(el('option', shown.length ? 'Select an accessory…' : 'No matching unselected accessories'));
     $('device').options[0].value = '';
     for (const [i,item] of shown.entries()) {
-      const o = el('option', item.name + ' — ' + item.bridgeName + ' · ' + (item.type || item.kind) + ' (' + item.deviceId + ')');
+      const o = el('option', item.name + ' — ' + (item.host ? (item.hostName || item.host) + ' / ' : '') + item.bridgeName + ' · ' + (item.type || item.kind) + ' (' + item.deviceId + ')');
       o.value = String(i); $('device').append(o);
     }
     $('add').disabled = true;
@@ -46,15 +46,15 @@
       for (const d of source.devices || []) {
         n++;
         const match = items.find(i => i.deviceId === d.deviceId && i.name === d.expectedName &&
-          (source.bridgeId ? i.bridgeId === String(source.bridgeId).replace(/[:-]/g,'').toUpperCase() : i.port === source.port));
+          relayConfig.sameSource(source,i));
         const card = el('div', undefined, 'border rounded p-2 mb-2');
         const row = el('div', undefined, 'd-flex justify-content-between align-items-center mb-1');
         row.append(el('strong',d.expectedName),button('Remove',() => {
           source.devices = source.devices.filter(x => x !== d);
-          if (source.bridgeId && !source.devices.length) config.sources = config.sources.filter(x => x !== source);
+          if ((source.bridgeId || source.host) && !source.devices.length) config.sources = config.sources.filter(x => x !== source);
           change(); renderSelected(); renderChoices();
         }));
-        card.append(row,el('div', (match?.bridgeName || source.id) + ' · ' + d.deviceId +
+        card.append(row,el('div', (match?.hostName ? match.hostName + ' / ' : source.host ? source.host + ' / ' : '') + (match?.bridgeName || source.id) + ' · ' + d.deviceId +
           (scanned && !match ? ' · Not found in latest scan' : ''),'small text-muted mb-2'));
         const inp = el('input',undefined,'form-control form-control-sm');
         inp.value = d.name || ''; inp.placeholder = 'Alexa name (optional)'; inp.setAttribute('aria-label','Alexa name for '+d.expectedName);
@@ -78,17 +78,84 @@
       $('relays').append(row);
     }
   }
+  function validIP(ip) {
+    const parts = ip.split('.');
+    if (parts.length !== 4 || parts.some(p => !/^(0|[1-9]\d{0,2})$/.test(p) || Number(p)>255)) return false;
+    const [a,b] = parts.map(Number);
+    return a===10 || (a===172 && b>=16 && b<=31) || (a===192 && b===168);
+  }
+  const validPIN = pin => /^\d{3}-\d{2}-\d{3}$/.test(pin);
+  function invalidateHost(host) {
+    items = items.filter(i => i.host !== host);
+    renderChoices(); renderSelected();
+  }
+  function renderHosts() {
+    const picker = $('host-candidate');
+    picker.replaceChildren();
+    const placeholder = el('option','Pick a host or enter its IP below'); placeholder.value=''; picker.append(placeholder);
+    const groups = new Map();
+    for (const c of candidates) {
+      if (!groups.has(c.host)) groups.set(c.host,[]);
+      groups.get(c.host).push(c);
+    }
+    for (const [host,cs] of groups) {
+      const o=el('option',host+' — '+cs.map(c=>c.name).join(', ')); o.value=host; picker.append(o);
+    }
+    const list=$('approved-hosts'); list.replaceChildren();
+    for (const h of config.remoteHosts || []) {
+      const card=el('div',undefined,'border rounded p-2 mb-3');
+      const row=el('div',undefined,'d-flex justify-content-between align-items-center');
+      row.append(el('strong',(h.name ? h.name+' · ' : '')+h.host),button('Remove approval',()=>{
+        if ((config.sources || []).some(s=>s.host===h.host && s.devices?.length)) {
+          homebridge.toast.error('Remove this host’s selected accessories first.'); return;
+        }
+        config.sources=(config.sources || []).filter(s=>s.host!==h.host);
+        config.remoteHosts=config.remoteHosts.filter(x=>x!==h);
+        invalidateHost(h.host); change(); renderHosts();
+      }));
+      card.append(row,el('p','Manual HAP ports / per-bridge PIN overrides','small text-muted mt-2 mb-1'));
+      for (const b of h.bridges || []) {
+        const part=el('div',undefined,'d-flex justify-content-between align-items-center mb-1');
+        part.append(el('span',(b.name || 'Port')+' '+b.port+(b.pin?' · PIN override':''),'small'),button('Remove',()=>{
+          h.bridges=h.bridges.filter(x=>x!==b);
+          invalidateHost(h.host); change(); renderHosts();
+        })); card.append(part);
+      }
+      const port=el('input',undefined,'form-control form-control-sm mb-1'); port.type='number';port.min=1;port.max=65535;port.placeholder='HAP port (not UI port)';port.setAttribute('aria-label','Manual HAP port for '+h.host);
+      const pin=el('input',undefined,'form-control form-control-sm mb-1');pin.type='password';pin.placeholder='Optional bridge PIN override';pin.autocomplete='off';pin.setAttribute('aria-label','Bridge PIN override for '+h.host);
+      const name=el('input',undefined,'form-control form-control-sm mb-1');name.placeholder='Bridge name (optional)';name.setAttribute('aria-label','Manual bridge name for '+h.host);
+      const id=el('input',undefined,'form-control form-control-sm mb-1');id.placeholder='Bridge username / ID (optional)';id.setAttribute('aria-label','Manual bridge ID for '+h.host);
+      const add=el('button','Add / update manual port','btn btn-outline-primary btn-sm');add.type='button';
+      add.addEventListener('click',()=>{
+        const n=Number(port.value),secret=pin.value.trim();
+        if (!Number.isInteger(n)||n<1||n>65535||(secret&&!validPIN(secret))) {homebridge.toast.error('Enter a valid HAP port and optional PIN.');return;}
+        h.bridges ||= [];
+        const existing=h.bridges.find(b=>b.port===n);
+        const announced=candidates.find(c=>c.host===h.host&&c.port===n);
+        const entered=id.value.trim().replace(/[:-]/g,'').toUpperCase();
+        if (entered && !/^[0-9A-F]{12}$/.test(entered)) {homebridge.toast.error('Bridge ID must contain 12 hexadecimal characters.');return;}
+        if (entered && announced && entered!==announced.bridgeId) {homebridge.toast.error('Bridge ID conflicts with the latest advertisement.');return;}
+        const bridgeId=entered || existing?.bridgeId || announced?.bridgeId;
+        const entry={port:n,name:name.value.trim(),...(secret?{pin:secret}:{}),...(bridgeId?{bridgeId}:{})};
+        h.bridges=h.bridges.filter(b=>b.port!==n && (!bridgeId||b.bridgeId!==bridgeId));h.bridges.push(entry);
+        change(); invalidateHost(h.host); renderHosts();
+      });
+      card.append(port,pin,name,id,add);list.append(card);
+    }
+  }
   async function refresh() {
     if (busy) return;
     busy = true; $('refresh').disabled = true; $('status').textContent = 'Scanning local bridges…';
     $('warnings').replaceChildren();
     try {
-      const result = await homebridge.request('/discover');
-      items = result.items; scanned = true;
+      const approved = JSON.parse(JSON.stringify(config.remoteHosts || []));
+      const result = await homebridge.request('/discover',{remoteHosts:approved});
+      items = result.items.filter(i=>!i.host || (config.remoteHosts || []).some(h=>h.host===i.host) && JSON.stringify(config.remoteHosts || [])===JSON.stringify(approved));
+      candidates = result.candidates || []; scanned = true;
       $('status').textContent = items.length + ' compatible accessories · ' + result.bridgeCount + ' configured bridges';
       for (const e of result.errors) $('warnings').append(el('div',e.bridgeName + ': ' + e.message));
       if (!items.length) $('warnings').append(el('p','Check that Homebridge and child bridges are running with UI accessory control enabled.'));
-      renderChoices(); renderSelected();
+      renderHosts(); renderChoices(); renderSelected();
     } catch (e) {
       $('status').textContent = 'Discovery failed. Existing selections have not changed.';
       $('warnings').append(el('p',e?.message || 'Check Homebridge logs and try Refresh again.'));
@@ -106,6 +173,20 @@
       if (!Number.isInteger(n) || n < 5 || n > 120) { $('poll').value = config.pollSeconds ?? 10; return; }
       config.pollSeconds = n; change();
     });
+    $('host-candidate').addEventListener('change',()=>{
+      $('host-ip').value=$('host-candidate').value;
+      const h=(config.remoteHosts || []).find(x=>x.host===$('host-ip').value);
+      $('host-name').value=h?.name || ''; $('host-pin').value='';
+    });
+    $('approve-host').addEventListener('click',()=>{
+      const host=$('host-ip').value.trim(), pin=$('host-pin').value.trim(), name=$('host-name').value.trim();
+      if (!validIP(host)||!validPIN(pin)) {homebridge.toast.error('Use a private IPv4 address and Homebridge PIN (XXX-XX-XXX).');return;}
+      config.remoteHosts ||= [];
+      const current=config.remoteHosts.find(h=>h.host===host);
+      if (current) {current.pin=pin;current.name=name;}
+      else config.remoteHosts.push({host,pin,name,bridges:[]});
+      $('host-pin').value=''; change(); invalidateHost(host); renderHosts(); refresh();
+    });
     $('refresh').addEventListener('click',refresh);
     $('search').addEventListener('input',renderChoices);
     $('device').addEventListener('change',() => { $('add').disabled = $('device').value === ''; });
@@ -122,7 +203,7 @@
       let id; do { id = 'relay-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2,8); } while (config.relays.some(r => r.id === id));
       config.relays.push({id,name}); $('relay-name').value = ''; change(); renderRelays();
     });
-    renderChoices(); renderSelected(); renderRelays(); await refresh();
+    renderHosts(); renderChoices(); renderSelected(); renderRelays(); await refresh();
   } catch (e) {
     $('status').textContent = 'Unable to load settings: ' + (e?.message || 'unknown error');
   }

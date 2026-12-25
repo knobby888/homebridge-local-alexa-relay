@@ -1,6 +1,6 @@
 {
   "name": "homebridge-local-alexa-relay",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Opt-in local Matter bridge from Homebridge accessories and Apple Home automation relays to Alexa",
   "main": "index.js",
   "license": "MIT",
@@ -18,7 +18,7 @@
   },
   "scripts": {
     "test": "node --test test/*.test.js",
-    "check": "node --check index.js && node --check lib/hap.js && node --check lib/devices.js && node --check lib/bridges.js && node --check homebridge-ui/server.js && node --check homebridge-ui/public/config.js && node --check homebridge-ui/public/settings.js"
+    "check": "node --check index.js && node --check lib/hap.js && node --check lib/devices.js && node --check lib/bridges.js && node --check homebridge-ui/server.js && node --check homebridge-ui/public/config.js && node --check homebridge-ui/public/settings.js && node --check lib/lan.js"
   },
   "files": [
     "index.js",

@@ -3,6 +3,28 @@
     <label for="platform-name">Plugin name</label>
     <input id="platform-name" class="form-control" />
   </div>
+  <hr />
+  <h5>Other Homebridge hosts</h5>
+  <p class="small text-muted">Approve only your own Homebridge Pis. Discovery lists LAN HAP advertisements without contacting them. Approved hosts use insecure HAP with a PIN; keep this on your trusted LAN.</p>
+  <div class="form-group mb-2">
+    <label for="host-candidate">Discovered hosts</label>
+    <select id="host-candidate" class="form-control"><option value="">Refresh to discover hosts</option></select>
+  </div>
+  <div class="form-group mb-2">
+    <label for="host-ip">Private IPv4 address</label>
+    <input id="host-ip" class="form-control" placeholder="192.168.1.20" />
+  </div>
+  <div class="form-group mb-2">
+    <label for="host-name">Host name (optional)</label>
+    <input id="host-name" class="form-control" placeholder="Main Pi" />
+  </div>
+  <div class="form-group mb-2">
+    <label for="host-pin">Homebridge PIN</label>
+    <input id="host-pin" type="password" class="form-control" placeholder="XXX-XX-XXX" autocomplete="off" />
+  </div>
+  <button id="approve-host" type="button" class="btn btn-primary mb-3">Approve / update host</button>
+  <div id="approved-hosts"></div>
+  <hr />
   <div class="d-flex align-items-center justify-content-between mb-2">
     <h5 class="mb-0">Compatible accessories</h5>
     <button id="refresh" type="button" class="btn btn-outline-primary btn-sm">Refresh</button>
@@ -10,7 +32,7 @@
   <p id="status" class="text-muted small" role="status" aria-live="polite">Looking for local bridges…</p>
   <div id="warnings" role="status" class="small text-warning"></div>
   <div class="form-group mb-2">
-    <label for="search">Search by device, bridge or type</label>
+    <label for="search">Search by device, host, bridge or type</label>
     <input id="search" class="form-control" type="search" placeholder="e.g. dummy, kitchen, light" />
   </div>
   <div class="form-group mb-2">

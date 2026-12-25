@@ -2,14 +2,18 @@
 (function (root) {
   'use strict';
   const norm = id => String(id || '').replace(/[:-]/g, '').toUpperCase();
+  const hostOf = item => item.host || '';
+  function sameSource(s,item) {
+    return hostOf(s) === hostOf(item) && (s.bridgeId
+      ? !!item.bridgeId && norm(s.bridgeId) === norm(item.bridgeId)
+      : s.port === item.port);
+  }
   function findSource(config, item) {
     const sources = config.sources || [];
-    return sources.find(s => !s.bridgeId && s.port === item.port) ||
-      sources.find(s => s.bridgeId && norm(s.bridgeId) === norm(item.bridgeId));
+    return sources.find(s => !s.bridgeId && sameSource(s,item)) || sources.find(s => sameSource(s,item));
   }
   function isSelected(config, item) {
-    return (config.sources || []).some(s =>
-      (s.bridgeId ? norm(s.bridgeId) === norm(item.bridgeId) : s.port === item.port) &&
+    return (config.sources || []).some(s => sameSource(s,item) &&
       (s.devices || []).some(d => d.deviceId === item.deviceId));
   }
   function addDevice(config, item, name = '') {
@@ -17,20 +21,20 @@
     config.sources ||= [];
     let source = findSource(config, item);
     if (!source) {
-      const base = 'hb-' + norm(item.bridgeId).toLowerCase();
+      const base = 'hb-' + (hostOf(item) ? hostOf(item).replace(/\./g,'-') + '-' : '') + (norm(item.bridgeId).toLowerCase() || item.port);
       let id = base, n = 1;
       while (config.sources.some(s => s.id === id)) id = base + '-' + n++;
-      source = {id, bridgeId:norm(item.bridgeId), devices:[]};
+      source = {id, ...(item.host ? {host:item.host} : {}), ...(item.bridgeId && !item.manual ? {bridgeId:norm(item.bridgeId)} : {port:item.port}), devices:[]};
       config.sources.push(source);
     }
     (source.devices ||= []).push({deviceId:item.deviceId, expectedName:item.name, name:name.trim()});
     return true;
   }
   function matches(item, query) {
-    const text = [item.name, item.bridgeName, item.kind, item.type, item.deviceId].join(' ').toLowerCase();
+    const text = [item.name, item.bridgeName, item.host, item.hostName, item.kind, item.type, item.deviceId].join(' ').toLowerCase();
     return query.toLowerCase().trim().split(/\s+/).every(word => text.includes(word));
   }
-  const api = {findSource, isSelected, addDevice, matches};
+  const api = {sameSource,findSource, isSelected, addDevice, matches};
   if (typeof module !== 'undefined') module.exports = api;
   else root.relayConfig = api;
 })(typeof window !== 'undefined' ? window : globalThis);

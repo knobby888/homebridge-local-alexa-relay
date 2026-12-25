@@ -294,3 +294,97 @@ test('automatic source cannot duplicate a configured manual source on the same p
   assert.equal(c.definitions.size,1);
   assert.ok(c.definitions.has(p.uuid('source:legacy:2.8')));
 });
+
+const {privateHost,validateHosts} = require('../lib/lan');
+const {remoteCandidates,approvedBridges} = require('../lib/bridges');
+const hostA='192.168.10.20',hostB='192.168.10.21',remoteId='AABBCC100001',remoteChild='AABBCC100002';
+const announcement=(id,port,host,name='Remote')=>({txt:{id},port,addresses:[host],name});
+test('remote hosts reject public, loopback, DNS and invalid PINs; unapproved HAP requests rejected',async()=>{
+  for (const host of ['8.8.8.8','127.0.0.1','169.254.1.1','::1','localhost','192.168.1.01','192.168.1.1:1234','100.64.1.1']) {
+    assert.equal(privateHost(host),false);
+    assert.throws(()=>validateHosts([{host,pin}]),/private IPv4/);
+  }
+  for(const host of ['10.0.0.1','172.16.0.1','172.31.0.1',hostA]) assert.equal(privateHost(host),true);
+  assert.throws(()=>validateHosts([{host:hostA,pin:'bad'}]),/PIN/);
+  assert.throws(()=>validateConfig({sources:[{id:'remote',host:hostA,bridgeId:remoteId}]}),/approved/);
+  await assert.rejects(hap.inventory({host:hostA,port:1234,pin}),/Invalid/);
+  await assert.rejects(hap.inventory({host:'8.8.8.8',port:1234,pin,approved:true}),/Invalid/);
+});
+test('mDNS discovers remote main/child candidates but never probes unapproved IPs',async t=>{
+  const file=await configFile(t,configFor(12345,12346));
+  const ads=[announcement(remoteId,12345,hostA,'Main Pi'),announcement(remoteChild,23456,hostA,'Dummy child'),
+    announcement('AABBCC100003',12345,hostB),announcement('AABBCC100004',12345,'8.8.8.8'),announcement(ownId,12345,hostA)];
+  let calls=[];
+  const inventory=async b=>{calls.push(b);return namedSwitch('Dummy switch');};
+  const unapproved=await discoverAccessories(file,async()=>ads,inventory,[]);
+  assert.equal(unapproved.candidates.length,3);
+  assert.equal(calls.filter(b=>b.host).length,0);
+  calls=[];
+  const approved=await discoverAccessories(file,async()=>ads,inventory,[{host:hostA,pin,name:'Main Pi'}]);
+  assert.equal(calls.filter(b=>b.host===hostA).length,2);
+  assert.equal(calls.some(b=>b.host===hostB),false);
+  assert.equal(approved.items.filter(i=>i.host===hostA).length,2);
+  assert.ok(approved.items.some(i=>i.bridgeId===remoteChild&&i.type==='Switch'));
+  assert.equal(JSON.stringify(approved).includes(pin),false);
+});
+test('manual IPv4 and port fallback works without mDNS; per-bridge PIN overrides host PIN',async t=>{
+  const file=await configFile(t,configFor(12345,12346)),calls=[];
+  const override='111-22-333';
+  const hosts=[{host:hostA,pin,bridges:[{port:12345,pin:override,name:'Manual dummy'}]}];
+  const result=await discoverAccessories(file,async()=>[],async b=>{calls.push(b);return namedSwitch('Dummy');},hosts);
+  const remote=calls.find(b=>b.host===hostA);
+  assert.equal(remote.pin,override);
+  assert.equal(remote.approved,true);
+  const item=result.items.find(i=>i.host===hostA);
+  assert.equal(item.manual,true);
+  const config={remoteHosts:hosts};
+  assert.equal(selection.addDevice(config,item),true);
+  assert.equal(config.sources[0].host,hostA);
+  assert.equal(config.sources[0].port,12345);
+  assert.equal(selection.addDevice(config,{...item,bridgeId:remoteId}),false);
+  assert.equal(JSON.stringify(result).includes(override),false);
+});
+test('same ports and device IDs on different Pis remain separate; duplicate bridge IDs rejected',()=>{
+  const base={bridgeId:remoteId,host:hostA,port:12345,deviceId:'2.8',name:'Dummy'};
+  const config={sources:[]};
+  assert.ok(selection.addDevice(config,base));
+  assert.ok(selection.addDevice(config,{...base,host:hostB,bridgeId:remoteChild}));
+  assert.ok(!selection.addDevice(config,{...base,port:23456}));
+  assert.equal(config.sources.length,2);
+  assert.ok(selection.matches({...base,hostName:'Main Pi'},'main pi dummy'));
+  const cs=remoteCandidates([announcement(remoteId,12345,hostA),announcement(remoteId,12346,hostB)]);
+  assert.equal(approvedBridges(cs,validateHosts([{host:hostA,pin},{host:hostB,pin}])).length,0);
+  assert.equal(remoteCandidates([announcement(remoteId,12345,hostA),announcement(remoteId,12346,hostA)]).length,0);
+});
+test('remote command forwarding and dynamic port recovery use the approved numeric IP and correct PIN',async t=>{
+  const child=await mockServer(t),next=await mockServer(t),c=context();
+  child.data=namedSwitch('Dummy');next.data=namedSwitch('Dummy');
+  const file=await configFile(t,configFor(12345,12346));
+  c.api.user={configPath:()=>file};
+  const hosts=[{host:hostA,pin}];
+  const source={id:'remote-child',host:hostA,bridgeId:remoteChild,devices:[{deviceId:'2.8',expectedName:'Dummy'}]};
+  const p=new LocalAlexaRelay(c.log,{remoteHosts:hosts,sources:[source]},c.api);
+  t.after(()=>c.events.emit('shutdown'));
+  let port=child.port,offline=false;
+  p.resolveSources=()=>resolveBridges(file,async()=>offline?[]:[announcement(remoteChild,port,hostA)],hosts);
+  const original=http.request, captured=[];
+  t.mock.method(http,'request',(options,callback)=>{
+    captured.push({...options});
+    assert.equal(options.hostname,hostA);
+    assert.equal(options.headers.Authorization,pin);
+    return original({...options,hostname:'127.0.0.1'},callback);
+  });
+  await p.start();
+  assert.equal(c.definitions.size,1);
+  const d=[...c.definitions.values()][0];
+  await d.handlers.onOff.on();
+  assert.deepEqual(child.writes,[{aid:2,iid:9,value:true}]);
+  port=next.port;await p.scan(p.config.sources[0]);await d.handlers.onOff.on();
+  assert.equal(next.writes.length,1);
+  assert.equal(c.definitions.size,1);
+  offline=true;await p.scan(p.config.sources[0]);
+  assert.equal(c.state.get(d.UUID+':bridgedDeviceBasicInformation').reachable,false);
+  await assert.rejects(d.handlers.onOff.off(),/unavailable/);
+  assert.equal(c.removed.length,0);
+  assert.ok(captured.length>0);
+});

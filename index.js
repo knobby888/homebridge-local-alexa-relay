@@ -1,6 +1,7 @@
 'use strict';
 const hap = require('./lib/hap');
 const {normalizeId, resolveBridges} = require('./lib/bridges');
+const {validateHosts, privateHost, validPin} = require('./lib/lan');
 const {discover, toPercent, clamp} = require('./lib/devices');
 const PLUGIN = 'homebridge-local-alexa-relay';
 const PLATFORM = 'LocalAlexaRelay';
@@ -13,20 +14,24 @@ module.exports = api => api.registerPlatform(PLUGIN, PLATFORM, LocalAlexaRelay);
 
 function validateConfig(config) {
   const c = config || {};
+  const remoteHosts = validateHosts(c.remoteHosts);
   const ids = new Set(), ports = new Set(), bridgeIds = new Set(), relays = new Set();
   if (c.sources !== undefined && !Array.isArray(c.sources)) throw Error('sources must be an array');
   if (c.relays !== undefined && !Array.isArray(c.relays)) throw Error('relays must be an array');
   const sources = (c.sources || []).map(s => {
     const id = clean(s?.id);
     if (!validId(id) || ids.has(id)) throw Error('Each source needs a distinct ID (letters, numbers, - or _)');
+    const host = s.host || '';
+    if (host && (!privateHost(host) || !remoteHosts.some(h => h.host === host))) throw Error('Source ' + id + ' requires an approved private host');
+    if (host && s.pin !== undefined && !validPin(s.pin)) throw Error('Invalid source PIN');
     const bridgeId = normalizeId(s.bridgeId);
     if (s.bridgeId !== undefined) {
       if (!bridgeId || bridgeIds.has(bridgeId)) throw Error('Source ' + id + ' needs a distinct valid bridge ID');
       bridgeIds.add(bridgeId);
     } else {
-      if (!Number.isInteger(s.port) || s.port < 1 || s.port > 65535 || ports.has(s.port)) throw Error('Source ' + id + ' needs a distinct valid local HAP port');
-      if (!/^\d{3}-\d{2}-\d{3}$/.test(s.pin)) throw Error('Source ' + id + ' needs its Homebridge PIN');
-      ports.add(s.port);
+      if (!Number.isInteger(s.port) || s.port < 1 || s.port > 65535 || ports.has(host + ':' + s.port)) throw Error('Source ' + id + ' needs a distinct valid local HAP port');
+      if (!host && !validPin(s.pin)) throw Error('Source ' + id + ' needs its Homebridge PIN');
+      ports.add(host + ':' + s.port);
     }
     ids.add(id);
     if (s.devices !== undefined && !Array.isArray(s.devices)) throw Error('Source ' + id + ': devices must be an array');
@@ -36,7 +41,7 @@ function validateConfig(config) {
       if (!serviceId(deviceId) || devices.has(deviceId) || !clean(d.expectedName)) throw Error('Source ' + id + ': each selected device requires a distinct ID and expected name');
       devices.set(deviceId, {expectedName: clean(d.expectedName), name: clean(d.name)});
     }
-    return {id, bridgeId, port:bridgeId ? undefined : s.port, pin:bridgeId ? undefined : s.pin, devices, queue:Promise.resolve(), logged:null, lastError:'', last:new Map(), missing:new Set()};
+    return {id, bridgeId, host, port:bridgeId ? undefined : s.port, pin:host ? s.pin : bridgeId ? undefined : s.pin, devices, queue:Promise.resolve(), logged:null, lastError:'', last:new Map(), missing:new Set()};
   });
   const relayList = (c.relays || []).map(r => {
     const id = clean(r?.id), name = clean(r?.name);
@@ -45,7 +50,7 @@ function validateConfig(config) {
   });
   const pollSeconds = Number(c.pollSeconds ?? 10);
   if (!Number.isFinite(pollSeconds) || pollSeconds < 5 || pollSeconds > 120) throw Error('pollSeconds must be between 5 and 120');
-  return {sources, relays:relayList, pollMs:pollSeconds * 1000};
+  return {sources, remoteHosts, relays:relayList, pollMs:pollSeconds * 1000};
 }
 module.exports.validateConfig = validateConfig;
 
@@ -101,9 +106,9 @@ class LocalAlexaRelay {
     try {
       // Share a single mDNS scan per cycle, without affecting manual sources on failure.
       let resolved;
-      if (this.config.sources.some(s => s.bridgeId)) {
-        try { resolved = await resolveBridges(this.api.user.configPath()); }
-        catch { resolved = {bridges:[]}; }
+      if (this.config.sources.some(s => s.bridgeId || s.host)) {
+        try { resolved = await this.resolveSources(); }
+        catch { resolved = {bridges:[],remoteBridges:[]}; }
       }
       await Promise.all(this.config.sources.map(s => this.enqueue(s, () => this.scan(s, resolved))));
     }
@@ -171,15 +176,18 @@ class LocalAlexaRelay {
       await this.markAvailable(uuid, true);
     }
   }
+  resolveSources() { return resolveBridges(this.api.user.configPath(), undefined, this.config.remoteHosts); }
   async connection(source, resolved) {
-    if (!source.bridgeId) return source;
-    const {bridges} = resolved || await resolveBridges(this.api.user.configPath());
-    const bridge = bridges.find(b => b.bridgeId === source.bridgeId);
-    if (!bridge?.port || !bridge.pin) throw Error('Configured local bridge is unavailable');
-    if (this.config.sources.some(s => !s.bridgeId && s.port === bridge.port)) {
+    if (!source.bridgeId && !source.host) return source;
+    const {bridges,remoteBridges} = resolved || await this.resolveSources();
+    const bridge = source.host
+      ? remoteBridges?.find(b => b.host === source.host && (source.bridgeId ? b.bridgeId === source.bridgeId : b.port === source.port && b.fixedPort))
+      : bridges.find(b => b.bridgeId === source.bridgeId);
+    if (!bridge?.port || !bridge.pin) throw Error('Configured bridge is unavailable; check approved host, mDNS or manual HAP port');
+    if (source.bridgeId && this.config.sources.some(s => !s.bridgeId && s.host === source.host && s.port === bridge.port)) {
       throw Error('Duplicate bridge: keep the original manual source and remove the automatic source');
     }
-    return bridge;
+    return {...bridge,pin:source.host && source.pin ? source.pin : bridge.pin};
   }
   async scan(source, resolved) {
     try {

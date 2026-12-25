@@ -47,3 +47,39 @@ test('settings UI searches, adds, renames, refreshes and removes without losing 
   assert.equal(saved[0].sources.length,1);
   assert.equal(saved[0].sources[0].pin,old[0].sources[0].pin);
 });
+test('UI approves a discovered Pi, searches remote devices and configures a manual PIN override',async t=>{
+  const dom=new JSDOM(fs.readFileSync(path.join(dir,'index.html'),'utf8'),{runScripts:'outside-only'});
+  t.after(()=>dom.window.close());
+  const w=dom.window,$=id=>w.document.getElementById(id);
+  const host='192.168.10.20',pin='234-56-789';
+  const candidate={host,bridgeId:'AABBCC100001',port:12345,name:'Dummy child'};
+  const item={host,hostName:'Main Pi',bridgeId:candidate.bridgeId,bridgeName:candidate.name,port:12345,deviceId:'2.8',name:'Dummy switch',type:'Switch',kind:'OnOffOutlet'};
+  let saved,requests=[];
+  w.homebridge={
+    getPluginConfig:async()=>[{platform:'LocalAlexaRelay',name:'Relay'}],
+    request:async(_path,payload)=>{requests.push(JSON.parse(JSON.stringify(payload)));return {items:payload.remoteHosts.length?[item]:[],candidates:[candidate],errors:[],bridgeCount:payload.remoteHosts.length};},
+    updatePluginConfig:async blocks=>{saved=JSON.parse(JSON.stringify(blocks));},
+    disableSaveButton(){},enableSaveButton(){},toast:{error(msg){throw Error(msg);}}
+  };
+  w.eval(fs.readFileSync(path.join(dir,'config.js'),'utf8'));
+  await w.eval(fs.readFileSync(path.join(dir,'settings.js'),'utf8'));
+  assert.equal(requests[0].remoteHosts.length,0);
+  $('host-candidate').value=host;$('host-candidate').dispatchEvent(new w.Event('change'));
+  assert.equal($('host-ip').value,host);
+  $('host-name').value='Main Pi';$('host-pin').value=pin;$('approve-host').click();await tick();
+  assert.equal(saved[0].remoteHosts[0].host,host);
+  assert.equal(requests.at(-1).remoteHosts[0].pin,pin);
+  assert.equal($('host-pin').value,'');
+  $('search').value='main pi dummy';$('search').dispatchEvent(new w.Event('input'));
+  assert.match($('device').options[1].textContent,/Main Pi/);
+  $('device').value='0';$('device').dispatchEvent(new w.Event('change'));$('add').click();await tick();
+  assert.equal(saved[0].sources[0].host,host);
+  assert.equal(saved[0].sources[0].bridgeId,candidate.bridgeId);
+  const section=$('approved-hosts');
+  section.querySelector('input[type=number]').value=12345;
+  section.querySelector('input[type=password]').value='111-22-333';
+  [...section.querySelectorAll('button')].find(b=>b.textContent.includes('manual port')).click();await tick();
+  assert.equal(saved[0].remoteHosts[0].bridges[0].pin,'111-22-333');
+  assert.equal(saved[0].remoteHosts[0].bridges[0].bridgeId,candidate.bridgeId);
+  assert.equal(saved[0].sources.length,1);
+});

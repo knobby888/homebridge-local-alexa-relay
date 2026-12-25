@@ -2,7 +2,7 @@
   "pluginAlias": "LocalAlexaRelay",
   "pluginType": "platform",
   "singular": true,
-  "headerDisplay": "Select compatible local Homebridge accessories. Nothing is exposed until selected and saved.",
+  "headerDisplay": "Select compatible accessories from this Homebridge or approved private LAN hosts. Nothing is exposed until selected and saved.",
   "schema": {
     "type": "object",
     "properties": {
@@ -69,6 +69,10 @@
               "title": "Automatic bridge ID (optional)",
               "type": "string",
               "pattern": "^[0-9A-Fa-f]{12}$"
+            },
+            "host": {
+              "title": "Approved remote private IPv4 address (omit for local)",
+              "type": "string"
             }
           }
         }
@@ -89,6 +93,57 @@
               "title": "Relay name",
               "type": "string",
               "required": true
+            }
+          }
+        }
+      },
+      "remoteHosts": {
+        "title": "Approved remote hosts",
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "host": {
+              "title": "Private IPv4 address",
+              "type": "string",
+              "required": true
+            },
+            "name": {
+              "title": "Host label",
+              "type": "string"
+            },
+            "pin": {
+              "title": "Default Homebridge PIN",
+              "type": "string",
+              "required": true
+            },
+            "bridges": {
+              "title": "Manual HAP ports and PIN overrides",
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "port": {
+                    "title": "HAP port",
+                    "type": "integer",
+                    "required": true,
+                    "minimum": 1,
+                    "maximum": 65535
+                  },
+                  "bridgeId": {
+                    "title": "Optional bridge ID",
+                    "type": "string"
+                  },
+                  "name": {
+                    "title": "Bridge name",
+                    "type": "string"
+                  },
+                  "pin": {
+                    "title": "Optional bridge PIN override",
+                    "type": "string"
+                  }
+                }
+              }
             }
           }
         }
