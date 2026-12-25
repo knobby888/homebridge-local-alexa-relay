@@ -175,3 +175,122 @@ test('native relay synchronizes HomeKit switch, Matter commands, and persisted c
   assert.equal(a.service.getCharacteristic().get(),true);
   assert.deepEqual(c.state.get(d.UUID+':onOff'),{onOff:true});
 });
+
+const fs = require('node:fs/promises');
+const os = require('node:os');
+const path = require('node:path');
+const {configuredBridges, advertisedPorts, resolveBridges, discoverAccessories} = require('../lib/bridges');
+const selection = require('../homebridge-ui/public/config');
+const mainId = 'AABBCC000001', childId = 'AABBCC000002', ownId = 'AABBCC000003';
+const configFor = (mainPort, childPort) => ({
+  bridge:{username:mainId, name:'Main',port:mainPort,pin},
+  platforms:[
+    {platform:'Dummy',name:'Dummy switches',_bridge:{username:childId,port:childPort}},
+    {platform:'LocalAlexaRelay',_bridge:{username:ownId,port:56789}}
+  ]
+});
+async function configFile(t,cfg) {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(),'relay-'));
+  t.after(()=>fs.rm(dir,{recursive:true,force:true}));
+  const file = path.join(dir,'config.json');
+  await fs.writeFile(file,JSON.stringify(cfg));
+  return file;
+}
+function namedSwitch(name) {
+  return [{aid:2,services:[
+    service('3E',1,[ch('23',2,name,['pr']),ch('30',3,'Serial-'+name,['pr'])]),
+    service('49',8,[ch('25',9,false)])
+  ]}];
+}
+test('configured main, platform and accessory child bridges; own bridge excluded',()=>{
+  const cfg = configFor(12345,undefined);
+  cfg.accessories=[{accessory:'DummySwitch',name:'Accessory bridge',_bridge:{username:'AA:BB:CC:00:00:04',port:12346,pin:'111-22-333'}}];
+  const bridges=configuredBridges(cfg);
+  assert.deepEqual(bridges.map(b=>b.bridgeId),[mainId,childId,'AABBCC000004']);
+  assert.equal(bridges[1].pin,pin);
+  assert.equal(bridges[2].pin,'111-22-333');
+});
+test('mDNS only accepts configured IDs and local addresses, rejects conflicting advertisements',()=>{
+  const bs=configuredBridges(configFor(12345,undefined));
+  const service=(id,port,address)=>({txt:{id},port,addresses:[address]});
+  const local=new Set(['127.0.0.1','192.168.1.2']);
+  const list=[service('AA:BB:CC:00:00:02',34567,'192.168.1.2'),service(ownId,3333,'127.0.0.1'),service(mainId,12345,'192.168.1.99')];
+  assert.deepEqual([...advertisedPorts(list,bs,local)],[[childId,34567]]);
+  list.push(service(childId,34568,'127.0.0.1'));
+  assert.equal(advertisedPorts(list,bs,local).has(childId),false);
+});
+test('discovery from main and dynamic child bridge; dummy switch, no PIN leakage, offline recovery',async t=>{
+  const main=await mockServer(t),child=await mockServer(t);
+  child.data=namedSwitch('Dummy Switch');
+  const file=await configFile(t,configFor(main.port,undefined));
+  let browse=async()=>[{txt:{id:childId},port:child.port,addresses:['127.0.0.1']}];
+  const result=await discoverAccessories(file,browse);
+  assert.equal(result.bridgeCount,2);
+  assert.equal(result.items.length,8);
+  const dummy=result.items.find(i=>i.name==='Dummy Switch');
+  assert.equal(dummy.bridgeId,childId);
+  assert.equal(dummy.type,'Switch');
+  assert.equal(dummy.kind,'OnOffOutlet');
+  assert.equal(JSON.stringify(result).includes(pin),false);
+  child.fail=true;
+  const offline=await discoverAccessories(file,browse);
+  assert.equal(offline.items.length,7);
+  assert.equal(offline.errors.length,1);
+  child.fail=false;
+  assert.equal((await discoverAccessories(file,browse)).items.length,8);
+  assert.equal((await resolveBridges(file,async()=>[])).bridges[1].port,undefined);
+});
+test('selection logic preserves original records, prevents duplicates and retains unavailable entries',()=>{
+  const legacy={id:'legacy',port:12345,pin,devices:[{deviceId:'2.8',expectedName:'Old',name:'Alias'}]};
+  const config={sources:[legacy],relays:[{id:'one',name:'Existing'}],_bridge:{username:ownId}};
+  const item={bridgeId:mainId,port:12345,deviceId:'2.8',name:'Old',kind:'OnOffOutlet',bridgeName:'Main'};
+  assert.equal(selection.addDevice(config,item),false);
+  assert.equal(selection.addDevice(config,{...item,deviceId:'2.9',name:'New'},' Custom '),true);
+  assert.equal(config.sources[0].id,'legacy');
+  assert.equal(legacy.devices[1].name,'Custom');
+  const dummy={...item,bridgeId:childId,port:5678,name:'Dummy switch',bridgeName:'Child',type:'Switch'};
+  assert.equal(selection.addDevice(config,dummy,'Alexa dummy'),true);
+  assert.equal(selection.addDevice(config,{...dummy,port:5679}),false);
+  assert.equal(selection.matches(dummy,'dummy child switch'),true);
+  assert.equal(selection.matches(dummy,'kitchen'),false);
+  assert.equal(config.sources.length,2);
+  assert.equal(config.sources[1].bridgeId,childId);
+  assert.equal(config.relays[0].name,'Existing');
+  assert.equal(config._bridge.username,ownId);
+});
+test('automatic source forwards dummy switch commands, survives port change without changing UUID',async t=>{
+  const main=await mockServer(t), child=await mockServer(t), next=await mockServer(t), c=context();
+  child.data=namedSwitch('Dummy Switch'); next.data=namedSwitch('Dummy Switch');
+  const file=await configFile(t,configFor(main.port,child.port));
+  c.api.user={configPath:()=>file};
+  const source={id:'hb-aabbcc000002',bridgeId:childId,devices:[{deviceId:'2.8',expectedName:'Dummy Switch',name:'Alexa Dummy'}]};
+  const p=new LocalAlexaRelay(c.log,{sources:[source]},c.api);
+  t.after(()=>c.events.emit('shutdown'));
+  await p.start();
+  assert.equal(c.definitions.size,1);
+  const d=[...c.definitions.values()][0];
+  assert.equal(d.displayName,'Alexa Dummy');
+  await d.handlers.onOff.on();
+  assert.deepEqual(child.writes,[{aid:2,iid:9,value:true}]);
+  await fs.writeFile(file,JSON.stringify(configFor(main.port,next.port)));
+  await p.scan(p.config.sources[0]);
+  await d.handlers.onOff.on();
+  assert.deepEqual(next.writes,[{aid:2,iid:9,value:true}]);
+  assert.equal(c.definitions.size,1);
+  assert.equal(c.removed.length,0);
+  assert.throws(()=>validateConfig({sources:[source,{...source,id:'duplicate'}]}),/distinct valid bridge ID/);
+});
+test('automatic source cannot duplicate a configured manual source on the same port',async t=>{
+  const main=await mockServer(t), child=await mockServer(t), c=context();
+  const file=await configFile(t,configFor(main.port,child.port));
+  c.api.user={configPath:()=>file};
+  const devices=[{deviceId:'2.8',expectedName:'Kitchen Lamp'}];
+  const p=new LocalAlexaRelay(c.log,{sources:[
+    {id:'legacy',port:child.port,pin,devices},
+    {id:'automatic',bridgeId:childId,devices}
+  ]},c.api);
+  t.after(()=>c.events.emit('shutdown'));
+  await p.start();
+  assert.equal(c.definitions.size,1);
+  assert.ok(c.definitions.has(p.uuid('source:legacy:2.8')));
+});

@@ -1,10 +1,10 @@
 # Local Alexa Relay for Homebridge
 
-Experimental **v0.1.0**, for Homebridge **2.6.x (or compatible 2.x newer versions)**. No extra cloud service, Alexa skill, account, API key, subscription, or runtime dependencies. Alexa itself still uses Amazon's services for voice processing and may require internet for setup. Device commands from the Matter bridge are routed locally.
+Experimental **v0.2.0**, for Homebridge **2.6.x (or compatible 2.x newer versions)**. No extra cloud service, Alexa skill, account, API key, subscription, or external discovery service. Alexa itself still uses Amazon's services for voice processing and may require internet for setup. Device commands from the Matter bridge are routed locally.
 
 ## Which devices?
 
-- **Existing Homebridge accessories:** selected lights (on/off or dimming), switches, outlets, temperature/humidity sensors, motion and contact sensors. Sources must be running on the same host as this plugin and expose their local HAP API. Supports the main bridge and explicitly configured child bridges.
+- **Existing Homebridge accessories:** selected lights (on/off or dimming), switches, outlets, temperature/humidity sensors, motion and contact sensors. Sources must be running on the same host as this plugin and expose their local HAP API. Discovers the main bridge and child bridges automatically, including Homebridge Dummy switches.
 - **Native Apple Home/HomeKit-only devices:** use an optional virtual on/off switch and Apple Home automations. No re-pairing or device reset. This does not import Apple Home's database; a virtual relay is not a direct connection to the accessory.
 - **Native Matter devices:** use the device's existing Apple Home sharing/pairing code to commission it into Alexa directly. No plugin is required.
 
@@ -21,7 +21,7 @@ Alexa's support for individual Matter device types and commissioning may vary by
 Copy the supplied npm tarball to the Homebridge host, then from the shell in the directory containing it:
 
 ```sh
-sudo npm install -g ./homebridge-local-alexa-relay-0.1.0.tgz
+sudo npm install -g ./homebridge-local-alexa-relay-0.2.0.tgz
 ```
 
 Use the administrative install method appropriate for your Homebridge environment (in Docker, install inside the container or use the UI terminal). Restart Homebridge. Locate Local Alexa Relay in Plugins; use its settings form or add its platform configuration to the existing `platforms` array. Do not overwrite your entire config.json.
@@ -30,7 +30,16 @@ Use the administrative install method appropriate for your Homebridge environmen
 
 **Security:** direct mirroring uses the same local insecure HAP interface used by Homebridge UI accessory control. Anyone who can reach a source HAP port and knows its PIN can control accessories. If you already use UI accessory control it may already be enabled. If not, only enable it if you accept this reduced isolation; never expose a HAP port to the internet or untrusted VLANs. This plugin never changes that setting itself. Direct source requests are restricted to IPv4 loopback (127.0.0.1), but enabling insecure mode affects the source server, not just this plugin. If you don't want insecure mode, use Option B.
 
-Add a source per Homebridge/HAP child bridge. Enter its fixed HAP port and actual Homebridge PIN (not Matter port or setup code). If a child bridge is assigned a dynamic HAP port, set a fixed unused port using that child's bridge config and restart. This example uses a placeholder port and PIN — replace them.
+**Automatic setup (recommended):**
+
+1. Open Local Alexa Relay settings in Homebridge UI. Discovery starts automatically and lists compatible, reachable HAP services on the main bridge and child bridges.
+2. Search by name, bridge, device type or ID; pick an accessory from the dropdown. Dummy switches appear as switches and are exposed to Matter as on/off outlets.
+3. Optionally enter a different Alexa name, then click **Add accessory**. Repeat as needed. Already-selected services are excluded from the dropdown. The selected list lets you edit names or remove devices.
+4. Use **Refresh** to scan again. Offline or missing selections are retained. Nothing is exposed just by scanning. Use the normal Homebridge **Save** button and restart the plugin bridge.
+
+Automatic sources store the configured Homebridge bridge identifier rather than its PIN or port. The plugin reads bridge configuration locally and resolves dynamic HAP ports using local mDNS advertisements matching configured bridge IDs and local interface addresses. Fixed ports are used directly. A child bridge used by this plugin is excluded; when running on the main bridge its own relay names are also excluded conservatively. If mDNS cannot find a dynamic child bridge, assign a fixed HAP port in Homebridge and retry. Discovery cannot import arbitrary native Apple Home accessories, Matter-only bridges, or HAP devices on other hosts. Compatible services must be reachable and report valid values at scan time.
+
+**Existing manual configuration (still supported):** Old source IDs, ports, PINs, selected device IDs, aliases and relays are preserved. When adding a device from a bridge already configured manually, the picker uses that original source instead of making a duplicate. Existing manually configured source details can be edited in Homebridge's JSON config editor. Enter the fixed HAP port and actual Homebridge PIN (not Matter port or setup code) if setting up a manual source. This example uses placeholder values — replace them.
 
 ```json
 {
@@ -48,6 +57,8 @@ Add a source per Homebridge/HAP child bridge. Enter its fixed HAP port and actua
   "relays": []
 }
 ```
+
+For manual setup only:
 
 1. Start the plugin with an empty devices array to discover supported HAP services **without exposing them**.
 2. In the Homebridge log, look for `Local source main:`. For example: `2.10 = Kitchen Lamp [DimmableLight]`.
@@ -95,6 +106,20 @@ From Homebridge UI, open the plugin child bridge's Matter pairing section. In Al
 - Removing a relay/device selection removes only this plugin's endpoint the next time it starts. Source device and Apple Home pairings are untouched. Remove automations referencing the virtual switch.
 - To roll back: delete the **Local Alexa Relay** child bridge from Alexa (and Apple Home if you paired its relay switches), remove the platform block from config, uninstall with `sudo npm uninstall -g homebridge-local-alexa-relay` and restart Homebridge. Restore previous UI accessory-control setting if you changed it solely for this plugin.
 
+## Upgrade and rollback from 0.1.0
+
+Back up Homebridge first. Test 0.2.0 on a development branch or a backed-up installation before publishing to stable. Existing manual selections keep the same UUID derivation and are not migrated automatically. New automatic sources use a stable bridge ID; their port is resolved at runtime. To revert to 0.1.0, restore the pre-upgrade Homebridge configuration and reinstall 0.1.0. Automatic sources introduced by 0.2.0 are not understood by 0.1.0; do not simply downgrade with them still configured. Renaming a previously exposed device is applied on restart, but Alexa may retain its own cached or user-defined name. Duplicate prevention covers selections in this plugin, not endpoints already commissioned through another Matter bridge.
+
+## Changelog
+
+### 0.2.0
+
+- Automatic local HAP discovery of the main bridge and compatible child bridges, with fixed and dynamic port resolution.
+- Searchable accessory dropdown, refresh, explicit selection/removal and custom names.
+- Dummy switch support in discovery; duplicate selection protection and preservation of old source IDs.
+- Existing Apple Home automation relays and manual source configuration unchanged.
+- Local-only discovery, no cloud service or Alexa skill.
+
 ## Development
 
 ```sh
@@ -103,6 +128,6 @@ npm run check
 npm pack
 ```
 
-This project is experimental, not certified by Apple, Amazon or the CSA. Automated tests use a local HAP simulator and Matter API doubles (7 tests passed). A separate Homebridge 2.6.0 integration test confirmed real HAP light reads/writes, registration of all seven supported Matter service types plus a virtual relay, and persistence of relay state across restart. The test environment required a loopback-only interface shim and could not perform LAN multicast commissioning. Actual Echo/Alexa and Apple Home automation commissioning have not been tested. No warranty. Never connect a safety-critical appliance to an automation relay.
+This project is experimental, not certified by Apple, Amazon or the CSA. Automated tests use a local HAP simulator, simulated mDNS responses and Matter API doubles. Tests cover legacy behavior, child bridge discovery, selection, duplicates, dummy switches and port changes. A separate v0.1.0 Homebridge 2.6.0 integration test confirmed real HAP light reads/writes, registration of all seven supported Matter service types plus a virtual relay, and persistence of relay state across restart. The test environment required a loopback-only interface shim and could not perform LAN multicast commissioning. Live LAN mDNS, the Homebridge UI host integration, actual Echo/Alexa commissioning and Apple Home automation commissioning for v0.2.0 have not been tested. Test on a real Homebridge installation before merging the development branch. No warranty. Never connect a safety-critical appliance to an automation relay.
 
 References: [Homebridge Matter documentation](https://developers.homebridge.io/homebridge/), [Homebridge UI accessory control](https://github.com/homebridge/homebridge-config-ui-x/wiki/Enabling-Accessory-Control), [Homebridge pairing](https://github.com/homebridge/homebridge/wiki/Connecting-Homebridge-To-HomeKit).

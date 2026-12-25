@@ -1,0 +1,43 @@
+<div id="relay-settings">
+  <div class="form-group mb-3">
+    <label for="platform-name">Plugin name</label>
+    <input id="platform-name" class="form-control" />
+  </div>
+  <div class="d-flex align-items-center justify-content-between mb-2">
+    <h5 class="mb-0">Compatible accessories</h5>
+    <button id="refresh" type="button" class="btn btn-outline-primary btn-sm">Refresh</button>
+  </div>
+  <p id="status" class="text-muted small" role="status" aria-live="polite">Looking for local bridges…</p>
+  <div id="warnings" role="status" class="small text-warning"></div>
+  <div class="form-group mb-2">
+    <label for="search">Search by device, bridge or type</label>
+    <input id="search" class="form-control" type="search" placeholder="e.g. dummy, kitchen, light" />
+  </div>
+  <div class="form-group mb-2">
+    <label for="device">Accessory</label>
+    <select id="device" class="form-control"></select>
+  </div>
+  <div class="form-group mb-2">
+    <label for="alias">Alexa name (optional)</label>
+    <input id="alias" class="form-control" placeholder="Use original name" />
+  </div>
+  <button id="add" type="button" class="btn btn-primary mb-4" disabled>Add accessory</button>
+  <h5>Selected accessories <span id="count" class="text-muted"></span></h5>
+  <p class="small text-muted">Only these devices will be exposed. Unavailable selections are kept until you remove them.</p>
+  <div id="selected"></div>
+  <hr />
+  <h5>Apple Home automation relays</h5>
+  <p class="small text-muted">Optional virtual switches for Apple Home automations; no automatic import of devices exclusive to Apple Home.</p>
+  <div id="relays"></div>
+  <div class="input-group mb-3">
+    <input id="relay-name" class="form-control" placeholder="New relay name" aria-label="New relay name" />
+    <button id="add-relay" type="button" class="btn btn-outline-primary">Add relay</button>
+  </div>
+  <div class="form-group mb-3">
+    <label for="poll">State refresh interval (seconds)</label>
+    <input id="poll" class="form-control" type="number" min="5" max="120" step="1" />
+  </div>
+  <p class="small text-muted">Discovery reads local Homebridge HAP bridges with UI accessory control enabled. Use Homebridge's Save button, then restart this plugin's bridge. Alexa commissioning requires Matter.</p>
+</div>
+<script src="config.js"></script>
+<script src="settings.js"></script>
