@@ -1,6 +1,6 @@
 # Local Alexa Relay for Homebridge
 
-Experimental **v0.3.0**, for Homebridge **2.6.x (or compatible 2.x newer versions)**. No extra cloud service, Alexa skill, account, API key, subscription, or external discovery service. Alexa itself still uses Amazon's services for voice processing and may require internet for setup. Device commands from the Matter bridge are routed locally.
+Experimental **v0.3.1**, for Homebridge **2.6.x (or compatible 2.x newer versions)**. No extra cloud service, Alexa skill, account, API key, subscription, or external discovery service. Alexa itself still uses Amazon's services for voice processing and may require internet for setup. Device commands from the Matter bridge are routed locally.
 
 ## Which devices?
 
@@ -8,20 +8,20 @@ Experimental **v0.3.0**, for Homebridge **2.6.x (or compatible 2.x newer version
 - **Native Apple Home/HomeKit-only devices:** use an optional virtual on/off switch and Apple Home automations. No re-pairing or device reset. This does not import Apple Home's database; a virtual relay is not a direct connection to the accessory.
 - **Native Matter devices:** use the device's existing Apple Home sharing/pairing code to commission it into Alexa directly. No plugin is required.
 
-Alexa's support for individual Matter device types and commissioning may vary by Echo model, region, firmware and account. The bridge is not Matter-certified. Sensors are read-only. Water leak sensors report dry/wet state through Matter’s LeakSensor device type; availability and Alexa routines vary by controller. Polling is not instantaneous, so keep original leak alerts active and do not rely on this experimental bridge as the sole water damage alarm. Real thermostats, window coverings, smoke alarms, cameras, security systems, locks, garage doors and media players are not supported by this release. Colour-capable lights must expose writable brightness and hue/saturation or colour temperature. Fans must expose writable on/active and rotation speed. Air-quality categories are approximate translations of the HomeKit qualitative scale. Do not use a virtual relay for safety-critical equipment.
+Alexa's support for individual Matter device types and commissioning may vary by Echo model, region, firmware and account. The bridge is not Matter-certified. Sensors are read-only. Water leak sensors report dry/wet state through Matter’s LeakSensor device type; availability and Alexa routines vary by controller. Polling is not instantaneous, so keep original leak alerts active and do not rely on this experimental bridge as the sole water damage alarm. Thermostats, window coverings, smoke alarms, cameras, security systems, locks, garage doors and media players are not supported by this release. Colour-capable lights must expose writable brightness and hue/saturation or colour temperature. Fans must expose writable on/active and rotation speed. Air-quality categories are approximate translations of the HomeKit qualitative scale. Do not use a virtual relay for safety-critical equipment.
 
 ## Before installing
 
 1. Back up Homebridge using its UI. Homebridge must be 2.6 or later in the 2.x series, using a supported Node.js version (22.12+, 24 or 26 as allowed by Homebridge).
 2. Check that you have an Alexa Matter-compatible Echo/controller. Keep Alexa and this child's Matter network on the same subnet with working local IPv6 and mDNS. ISP-provided IPv6 is not necessary. If using UniFi, start with both on the same IoT VLAN and no client isolation. Do not open WAN ports or expose any additional ports to the internet.
-3. Use a separate child bridge for this plugin. Enable **Matter** for the child bridge in Homebridge UI. Enable **HomeKit/HAP** as well if you want automation relays or Temperature Tiles. Existing plugins/bridges need not be re-paired.
+3. Use a separate child bridge for this plugin. Enable **Matter** for the child bridge in Homebridge UI. Enable **HomeKit/HAP** as well if you want automation relays. Existing plugins/bridges need not be re-paired.
 
 ## Install
 
 Copy the supplied npm tarball to the Homebridge host, then from the shell in the directory containing it:
 
 ```sh
-npm install --prefix /var/lib/homebridge ./homebridge-local-alexa-relay-0.2.4.tgz
+npm install --prefix /var/lib/homebridge ./homebridge-local-alexa-relay-0.3.1.tgz
 ```
 
 The command above is for the Homebridge Raspberry Pi APT image and should be run as the Homebridge service user in its terminal. Use the administrative install method appropriate for your Homebridge environment (in Docker, install inside the container or use the UI terminal). Restart Homebridge. Locate Local Alexa Relay in Plugins; use its settings form or add its platform configuration to the existing `platforms` array. Do not overwrite your entire config.json.
@@ -83,21 +83,15 @@ For manual setup only:
 
 The plugin subscribes to readable event-capable characteristics on selected services (enabled by default in v0.2.4). HAP notifications trigger a short coalesced, validated inventory refresh on the already-approved connection. If events are unsupported, rejected, or disconnected, periodic polling (default every 10 seconds) continues and the subscription is retried after a short cooldown. Actual latency varies and brief transitions may be coalesced or missed; keep native notifications for alarms. The plugin synchronizes real state to Matter and revalidates device identity before every write. It does not perform cloud discovery or change any source pairing. Source timeouts retain existing Matter endpoint IDs; source recovery needs no re-pair. HAP write errors are returned to the Matter controller rather than treated as success. Very large bridges may benefit from a longer polling interval (up to 120 seconds).
 
-### Optional Temperature Tiles (v0.3.0)
+### Faster dummy-switch and light commands (v0.3.1)
 
-Create read-only dashboard thermostat tiles in Apple Home using temperature sensors from any discovered local or approved Homebridge host. The feature is inspired by the author's separate [Temperature Tile plugin](https://github.com/knobby888/homebridge-temperature-tile), which remains independent and unchanged.
+Previously, forwarding a command to an automatically discovered bridge could run a new 2.2-second mDNS browse first. Now the relay reuses the most recently verified, approved host/port/PIN route for up to 30 seconds; ordinary polling refreshes it. Every command still checks the current HAP inventory, selected accessory name, device type and identity before writing. If the cached route fails during the read, the relay resolves again and may try a different verified route. Failed writes are never automatically repeated. No extra setup is required, and no existing endpoint IDs or selection settings change.
 
-1. Enable HomeKit/HAP for this plugin's child bridge; enable Matter too if using Alexa. For tiles alone, Matter is optional. Add the HAP bridge to Apple Home if not already paired.
-2. Open plugin settings, approve the required hosts, and refresh. Under **Temperature Tiles**, search and choose a temperature sensor. Optionally select humidity from the same or another bridge.
-3. Add a tile. The original sensor name is the default; edit the name, Celsius calibration offset or display units on the tile card. Save the settings and restart the plugin bridge.
-4. In Apple Home, place the new thermostat tile in the desired room. Apple controls tile appearance; this virtual thermostat never sends heating, cooling or setpoint commands. It reports off mode and mirrors the measured temperature as its target; attempts to change the virtual controls are rejected.
-5. In plugin settings, click **Refresh readings** to view the most recent reading, optional humidity, 24-hour minimum/maximum and up to seven days of local history. Samples are retained every five minutes while the temperature source is reachable. Readings are shown as stale if the source fails or updates stop. History starts fresh if a tile's sensor or calibration changes.
+For lights controlled through Homebridge Dummy plus an Apple Home automation, there is still an additional Apple Home hub/automation hop. Compare the time from Alexa's command to the dummy switch changing and then to the physical light changing. If the dummy changes promptly but the lamp lags, check the Apple Home automation and hub rather than reducing the relay's poll interval. Direct Matter pairing or selecting the real controllable HAP light (where available) avoids the additional automation hop. Do not remove currently paired dummy switches to test this.
 
-Tiles share discovery, live HAP events and the fallback polling interval with the relay; no additional network services, accounts, API credentials or polling loops are needed. Tile-only sources do not expose any Matter endpoint. To also expose a native temperature or humidity sensor to Alexa, select that sensor separately in Compatible accessories. Native Alexa device support depends on the Echo/controller. Virtual thermostat tiles are HAP-only, not Matter thermostats. A temperature sensor can be used by only one tile. For a sensor replacement, remove and re-add the tile after confirming the new accessory identity. Original Apple Home accessories, Matter IDs and existing relay settings are unchanged. Existing standalone Temperature Tile settings/history are not automatically imported.
+The optional integrated Temperature Tiles experiment from v0.3.0 has been removed. The standalone Temperature Tile plugin remains independent; this change does not modify its settings or pairings. Actual selected temperature/humidity sensors remain supported by the relay. Existing integrated tile configuration is ignored at runtime and removed from the plugin's settings when you open settings and save; other settings are retained. The old integrated history file is not deleted automatically. Previously created integrated tiles are removed from this relay's HAP bridge on restart.
 
-Local history is stored in `local-alexa-relay-tiles.json` in the Homebridge storage directory; it contains readings and sensor references but no PINs. It is not uploaded and is included in backups of that directory. The plugin does not change source bridge security settings. For tile-only use, the same approved-host and UI accessory control rules apply.
-
-## Option B — native Apple Home-only accessories
+### Option B — native Apple Home-only accessories
 
 No insecure mode is needed if you use only relays. Enable HomeKit/HAP and Matter for the plugin child bridge. Example:
 

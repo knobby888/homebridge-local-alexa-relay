@@ -16,7 +16,8 @@
     return (config.sources || []).some(s => sameSource(s,item) &&
       (s.devices || []).some(d => d.deviceId === item.deviceId));
   }
-  function ensureSource(config, item) {
+  function addDevice(config, item, name = '') {
+    if (isSelected(config, item)) return false;
     config.sources ||= [];
     let source = findSource(config, item);
     if (!source) {
@@ -26,12 +27,6 @@
       source = {id, ...(item.host ? {host:item.host} : {}), ...(item.bridgeId && !item.manual ? {bridgeId:norm(item.bridgeId)} : {port:item.port}), devices:[]};
       config.sources.push(source);
     }
-    return source;
-  }
-  function usesSource(config,id) {return (config.tiles||[]).some(t=>t.temperature?.sourceId===id||t.humidity?.sourceId===id);}
-  function addDevice(config, item, name = '') {
-    if (isSelected(config, item)) return false;
-    const source=ensureSource(config,item);
     (source.devices ||= []).push({deviceId:item.deviceId, expectedName:item.name, name:name.trim(), ...(item.lightProfile==='color'?{lightProfile:'color'}:{})});
     return true;
   }
@@ -39,7 +34,7 @@
     const text = [item.name, item.bridgeName, item.host, item.hostName, item.kind, item.type, item.deviceId].join(' ').toLowerCase();
     return query.toLowerCase().trim().split(/\s+/).every(word => text.includes(word));
   }
-  const api = {sameSource,findSource, isSelected, addDevice, matches, ensureSource, usesSource};
+  const api = {sameSource,findSource, isSelected, addDevice, matches};
   if (typeof module !== 'undefined') module.exports = api;
   else root.relayConfig = api;
 })(typeof window !== 'undefined' ? window : globalThis);

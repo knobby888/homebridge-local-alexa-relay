@@ -570,88 +570,78 @@ test('new colour lights get an explicit advanced profile; existing dimmers retai
   assert.equal(freshContext.state.get(d.UUID+':bridgedDeviceBasicInformation').reachable,false);
 });
 
-test('temperature tiles validate references, duplicate sensors and calibration',()=>{
-  const base={sources:[{id:'main',port:1234,pin}]};
-  const tile={id:'tile1',name:'Room',temperature:{sourceId:'main',deviceId:'2.11',expectedName:'Room temperature'}};
-  assert.equal(validateConfig({...base,tiles:[tile]}).tiles[0].offset,0);
-  assert.throws(()=>validateConfig({...base,tiles:[tile,{...tile,id:'tile2'}]}),/already used/);
-  assert.throws(()=>validateConfig({...base,tiles:[{...tile,offset:30}]}),/calibration/);
-  assert.throws(()=>validateConfig({...base,tiles:[{...tile,temperature:{...tile.temperature,sourceId:'not-approved'}}]}),/configured source/);
-});
-
-function addTileHap(c,storage){
-  const C=Object.fromEntries(['Name','CurrentTemperature','TargetTemperature','CurrentHeatingCoolingState','TargetHeatingCoolingState','TemperatureDisplayUnits','StatusFault','CurrentRelativeHumidity'].map(k=>[k,k]));
-  class Characteristic {
-    setProps(v){this.props=v;return this;}
-    onGet(fn){this.get=fn;return this;}
-    onSet(fn){this.set=fn;return this;}
-    updateValue(v){this.value=v;return this;}
-  }
-  class Service {
-    constructor(){this.chars=new Map();}
-    getCharacteristic(k){if(!this.chars.has(k))this.chars.set(k,new Characteristic());return this.chars.get(k);}
-    setCharacteristic(k,v){this.getCharacteristic(k).updateValue(v);return this;}
-    updateCharacteristic(k,v){return this.setCharacteristic(k,v);}
-    testCharacteristic(k){return this.chars.has(k);}
-    removeCharacteristic(char){for(const [k,v] of this.chars)if(v===char)this.chars.delete(k);}
-  }
-  class Accessory {
-    constructor(name,uuid){this.displayName=name;this.UUID=uuid;this.context={};}
-    getService(){return this.service;}
-    addService(){return this.service=new Service();}
-  }
-  c.api.hap.Characteristic=C;c.api.hap.Service={Thermostat:'Thermostat'};
-  c.api.platformAccessory=Accessory;c.accessories=[];
-  c.api.registerPlatformAccessories=(_p,_pl,items)=>c.accessories.push(...items);
-  c.api.unregisterPlatformAccessories=(_p,_pl,items)=>c.removed.push(...items);
-  c.api.updatePlatformAccessories=()=>{};
-  c.api.user={storagePath:()=>storage};
-  return C;
-}
-
-test('tile-only mode reads separate bridges, calibrates, retains identity, rejects writes and stores history',async t=>{
-  const fs=require('node:fs'),os=require('node:os'),path=require('node:path');
-  const storage=fs.mkdtempSync(path.join(os.tmpdir(),'relay-tiles-'));
-  t.after(()=>fs.rmSync(storage,{recursive:true,force:true}));
-  const temp=await mockServer(t),hum=await mockServer(t),c=context();
-  const C=addTileHap(c,storage);c.api.isMatterEnabled=()=>false;
-  const config={sources:[{id:'temp',port:temp.port,pin},{id:'hum',port:hum.port,pin}],tiles:[{id:'room',name:'Room Tile',temperature:{sourceId:'temp',deviceId:'2.11',expectedName:'Room temperature'},humidity:{sourceId:'hum',deviceId:'2.14',expectedName:'Kitchen Lamp'},offset:1.5,units:'F'}]};
-  const p=new LocalAlexaRelay(c.log,config,c.api);
-  await p.start();
-  try{
-    assert.equal(c.definitions.size,0);assert.equal(c.accessories.length,1);
-    const acc=c.accessories[0],svc=acc.service,read=k=>svc.getCharacteristic(k).get();
-    assert.equal(read(C.CurrentTemperature),21.8);assert.equal(read(C.TargetTemperature),21.8);
-    assert.equal(read(C.CurrentRelativeHumidity),51.3);assert.equal(read(C.TemperatureDisplayUnits),1);assert.equal(read(C.CurrentHeatingCoolingState),0);
-    assert.equal(svc.getCharacteristic(C.StatusFault).value,0);
-    assert.throws(()=>svc.getCharacteristic(C.TargetTemperature).set(25),/Read-only/);
-    assert.throws(()=>svc.getCharacteristic(C.TargetHeatingCoolingState).set(1),/Read-only/);
-    assert.equal(temp.writes.length+hum.writes.length,0);
-    const {readHistory}=require('../lib/tiles');
-    assert.equal(readHistory(storage).room.samples.length,1);
-    temp.fail=true;await p.scan(p.config.sources[0]);
-    assert.throws(()=>read(C.CurrentTemperature),/unavailable/);assert.equal(read(C.CurrentRelativeHumidity),51.3);
-    assert.equal(svc.getCharacteristic(C.StatusFault).value,1);
-    assert.equal(readHistory(storage).room.temperature,21.8);
-    assert.equal(readHistory(storage).room.available,false);
-    temp.fail=false;await p.scan(p.config.sources[0]);assert.equal(read(C.CurrentTemperature),21.8);
-    temp.data[0].services[0].characteristics[1].value='another-serial';
-    await p.scan(p.config.sources[0]);assert.throws(()=>read(C.CurrentTemperature),/unavailable/);
-    assert.equal(c.removed.length,0);
-  }finally{c.events.emit('shutdown');}
-});
-
-test('tile event subscription follows selected sensors even without Alexa exposure',async t=>{
-  const s=await mockServer(t,true),c=context(),C=addTileHap(c);
-  const target=s.data[0].services[2].characteristics[0];target.perms=['pr','ev'];
-  const p=new LocalAlexaRelay(c.log,{sources:[{id:'main',port:s.port,pin,devices:[{deviceId:'2.8',expectedName:'Kitchen Lamp'}]}],tiles:[{id:'living',name:'Tile',temperature:{sourceId:'main',deviceId:'2.11',expectedName:'Room temperature'}}]},c.api);
+test('fast dummy-switch commands reuse verified routes and skip the 2.2-second discovery wait',async t=>{
+  const child=await mockServer(t),c=context();
+  child.data=namedSwitch('Fake Hall Light');
+  const source={id:'dummy',bridgeId:childId,devices:[{deviceId:'2.8',expectedName:'Fake Hall Light'}]};
+  const p=new LocalAlexaRelay(c.log,{sources:[source]},c.api);
   t.after(()=>c.events.emit('shutdown'));
+  let lookups=0,slow=false;
+  p.resolveSources=async()=>{
+    lookups++;
+    if(slow)await new Promise(r=>setTimeout(r,2200));
+    return {bridges:[{bridgeId:childId,port:child.port,pin}],remoteBridges:[]};
+  };
   await p.start();
-  const wait=async pred=>{for(let i=0;i<100&&!pred();i++)await new Promise(r=>setTimeout(r,20));assert.ok(pred());};
-  await wait(()=>s.subscriptions.some(x=>x.iid===12));
+  slow=true;
+  const endpoint=[...c.definitions.values()][0],route=p.config.sources[0];
+  const expires=route.route.expires;
+  let start=performance.now();
+  await endpoint.handlers.onOff.on();
+  const fast=performance.now()-start;
+  assert.equal(lookups,1);
+  assert.equal(route.route.expires,expires,'cache hits must not renew TTL');
+  assert.deepEqual(child.writes,[{aid:2,iid:9,value:true}]);
+  route.route.expires=0;
+  start=performance.now();
+  await endpoint.handlers.onOff.off();
+  const cold=performance.now()-start;
+  assert.equal(lookups,2);
+  assert.deepEqual(child.writes,[{aid:2,iid:9,value:true},{aid:2,iid:9,value:false}]);
+  t.diagnostic('Mock LAN dummy-switch command: warm '+fast.toFixed(1)+' ms; rediscovery '+cold.toFixed(1)+' ms (simulated 2200 ms mDNS window).');
+  // Never reuse a route to bypass the fresh inventory/identity check.
+  child.data=namedSwitch('Different device');
+  await assert.rejects(endpoint.handlers.onOff.on(),/unavailable or changed/);
+  assert.equal(child.writes.length,2);
+  assert.equal(route.route,undefined);
+});
+
+test('fast route safely recovers a moved bridge before writing; write failures are never retried',async t=>{
+  const old=await mockServer(t),next=await mockServer(t),c=context();
+  old.data=namedSwitch('Dummy');next.data=namedSwitch('Dummy');
+  const p=new LocalAlexaRelay(c.log,{sources:[{id:'dummy',bridgeId:childId,devices:[{deviceId:'2.8',expectedName:'Dummy'}]}]},c.api);
+  t.after(()=>c.events.emit('shutdown'));
+  let port=old.port,lookups=0;
+  p.resolveSources=async()=>{lookups++;return {bridges:[{bridgeId:childId,port,pin}],remoteBridges:[]};};
+  await p.start();
+  const endpoint=[...c.definitions.values()][0];
+  old.fail=true;port=next.port;
+  await endpoint.handlers.onOff.on();
+  assert.equal(lookups,2);
+  assert.equal(old.writes.length,0);
+  assert.deepEqual(next.writes,[{aid:2,iid:9,value:true}]);
+  next.denied=true;
+  await assert.rejects(endpoint.handlers.onOff.toggle(),/refused/);
+  assert.equal(next.writes.length,2);
+  assert.equal(lookups,2);
+  assert.equal(p.config.sources[0].route,undefined);
   assert.equal(c.definitions.size,1);
-  const char=c.accessories[0].service.getCharacteristic(C.CurrentTemperature);
-  target.value=24.6;s.event([{aid:2,iid:12,value:24.6}]);
-  await wait(()=>char.value===24.6);
-  assert.equal(s.writes.length,0);
+});
+
+test('removed tile configuration is ignored and only obsolete relay-plugin tile is unregistered',async t=>{
+  const c=context(),s=await mockServer(t);
+  const oldConfig={sources:[{id:'original',port:s.port,pin,devices:[{deviceId:'2.8',expectedName:'Kitchen Lamp',name:'Original alias'}]}],tiles:[{id:'tile-old',name:'Old tile',temperature:{sourceId:'original',deviceId:'2.11',expectedName:'Room temperature'}}],pollSeconds:15,liveUpdates:false,startupDelay:0};
+  const p=new LocalAlexaRelay(c.log,oldConfig,c.api);
+  t.after(()=>c.events.emit('shutdown'));
+  const tile={UUID:p.uuid('hap-tile:tile-old'),context:{tileId:'tile-old'}};
+  const removedHap=[];
+  c.api.unregisterPlatformAccessories=(_p,_pl,items)=>removedHap.push(...items);
+  p.configureAccessory(tile);
+  await p.start();
+  assert.deepEqual(removedHap,[tile]);
+  assert.equal(c.definitions.size,1);
+  assert.equal(c.definitions.get(p.uuid('source:original:2.8')).displayName,'Original alias');
+  assert.equal(p.config.pollMs,15000);
+  assert.equal(p.config.liveUpdates,false);
+  assert.equal(p.config.tiles,undefined);
 });

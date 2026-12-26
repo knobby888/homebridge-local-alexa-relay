@@ -1,7 +1,6 @@
 'use strict';
 const {HomebridgePluginUiServer} = require('@homebridge/plugin-ui-utils');
 const {discoverAccessories} = require('../lib/bridges');
-const {readHistory}=require('../lib/tiles');
 const {validateHosts} = require('../lib/lan');
 class RelayUi extends HomebridgePluginUiServer {
   constructor() {
@@ -14,7 +13,6 @@ class RelayUi extends HomebridgePluginUiServer {
       pending = discoverAccessories(this.homebridgeConfigPath,undefined,undefined,hosts);
       try { return await pending; } finally { pending = undefined; }
     });
-    this.onRequest('/tile-status',()=>readHistory(this.homebridgeStoragePath));
     this.ready();
   }
 }

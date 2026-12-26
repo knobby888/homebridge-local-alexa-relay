@@ -1,6 +1,5 @@
 'use strict';
 const hap = require('./lib/hap');
-const {TileManager,validateTiles}=require('./lib/tiles');
 const {subscribe} = require('./lib/events');
 const {normalizeId, resolveBridges} = require('./lib/bridges');
 const {validateHosts, privateHost, validPin} = require('./lib/lan');
@@ -11,6 +10,8 @@ const clean = v => typeof v === 'string' ? v.trim() : '';
 const validId = v => /^[a-zA-Z0-9_-]{1,48}$/.test(v);
 const serviceId = v => /^\d+\.\d+$/.test(v);
 const stateKey = x => JSON.stringify(x);
+const ROUTE_TTL_MS = 30000;
+const sameRoute=(a,b)=>a&&b&&(a.host||'')===(b.host||'')&&a.port===b.port&&a.pin===b.pin;
 
 module.exports = api => api.registerPlatform(PLUGIN, PLATFORM, LocalAlexaRelay);
 
@@ -55,7 +56,7 @@ function validateConfig(config) {
   if (!Number.isFinite(pollSeconds) || pollSeconds < 5 || pollSeconds > 120) throw Error('pollSeconds must be between 5 and 120');
   const startupDelay = Number(c.startupDelay ?? 0);
   if (!Number.isInteger(startupDelay) || startupDelay < 0 || startupDelay > 60) throw Error('startupDelay must be 0–60 seconds');
-  return {sources, remoteHosts, tiles:validateTiles(c.tiles,sources), relays:relayList, pollMs:pollSeconds * 1000, liveUpdates:c.liveUpdates !== false, startupDelay};
+  return {sources, remoteHosts, relays:relayList, pollMs:pollSeconds * 1000, liveUpdates:c.liveUpdates !== false, startupDelay};
 }
 module.exports.validateConfig = validateConfig;
 
@@ -74,24 +75,23 @@ class LocalAlexaRelay {
     this.ready = false;
     try { this.config = validateConfig(config); }
     catch (e) { log.error('Configuration error: ' + e.message); return; }
+    if (Array.isArray(config?.tiles) && config.tiles.length) log.info('Temperature Tiles integration has been removed. Standalone Temperature Tile is unaffected.');
     api.on('didFinishLaunching', () => {
       this.start().catch(e => log.error('Startup failed: ' + e.message));
     });
-    api.on('shutdown', () => { this.stopped = true; clearTimeout(this.timer); for (const s of this.config.sources) this.stopEvents(s); this.tiles?.shutdown(); });
+    api.on('shutdown', () => { this.stopped = true; clearTimeout(this.timer); for (const s of this.config.sources) this.stopEvents(s); });
   }
   configureAccessory(accessory) { this.hapCache.set(accessory.UUID, accessory); }
   configureMatterAccessory(accessory) { this.matterCache.set(accessory.UUID, accessory); }
   uuid(key) { return this.hap.uuid.generate(PLUGIN + ':' + key); }
   async start() {
-    this.matterEnabled=!!(this.matter && this.api.isMatterEnabled?.());
-    if (!this.matterEnabled && !this.config.tiles.length) {
+    if (!this.matter || !this.api.isMatterEnabled?.()) {
       this.log.error('Matter is disabled. Enable Matter for this plugin bridge and restart. No devices were changed.');
       return;
     }
-    const hapEnabled=this.api.isHapEnabled?.()!==false;
-    if (!hapEnabled && (this.config.relays.length || this.config.tiles.length)) {
-      this.log.error('HomeKit/HAP is disabled for this bridge. Enable HAP to use Apple Home automation relays and temperature tiles.');
-      if(!this.config.tiles.length||!this.matterEnabled)return;
+    if (this.config.relays.length && this.api.isHapEnabled?.() === false) {
+      this.log.error('HomeKit/HAP is disabled for this bridge. Enable HAP to use Apple Home automation relays.');
+      return;
     }
     // Only remove endpoints explicitly absent from configuration. A failed
     // source never causes deletion or re-pairing of an existing endpoint.
@@ -100,14 +100,11 @@ class LocalAlexaRelay {
       for (const id of src.devices.keys()) wanted.add(this.uuid('source:' + src.id + ':' + id));
     }
     const oldMatter = [...this.matterCache.values()].filter(a => !wanted.has(a.UUID));
-    if (this.matterEnabled && oldMatter.length) await this.matter.unregisterPlatformAccessories(PLUGIN, PLATFORM, oldMatter);
+    if (oldMatter.length) await this.matter.unregisterPlatformAccessories(PLUGIN, PLATFORM, oldMatter);
     const wantedRelays = new Set(this.config.relays.map(r => this.uuid('hap-relay:' + r.id)));
-    for(const tile of this.config.tiles)wantedRelays.add(this.uuid('hap-tile:'+tile.id));
     const oldHap = [...this.hapCache.values()].filter(a => !wantedRelays.has(a.UUID));
-    if (hapEnabled && oldHap.length) this.api.unregisterPlatformAccessories(PLUGIN, PLATFORM, oldHap);
-    if(this.matterEnabled&&hapEnabled)for (const relay of this.config.relays) await this.makeRelay(relay);
-    else if(!this.matterEnabled&&(this.config.relays.length||this.config.sources.some(s=>s.devices.size)))this.log.warn('Matter disabled: only temperature tiles will update.');
-    if(hapEnabled&&this.config.tiles.length){this.tiles=new TileManager(this);this.tiles.setup();}
+    if (oldHap.length) this.api.unregisterPlatformAccessories(PLUGIN, PLATFORM, oldHap);
+    for (const relay of this.config.relays) await this.makeRelay(relay);
     this.ready = true;
     if (this.config.startupDelay) {
       this.timer=setTimeout(()=>this.cycle(),this.config.startupDelay*1000);this.timer.unref?.();
@@ -201,12 +198,35 @@ class LocalAlexaRelay {
     }
     return {...bridge,pin:source.host && source.pin ? source.pin : bridge.pin};
   }
+  rememberRoute(source,connection) {
+    // Only routes resolved using the normal approval/bridge checks are cached.
+    // Event traffic and repeated writes through the cache do not extend its life.
+    if(source.bridgeId||source.host)source.route={connection,expires:performance.now()+ROUTE_TTL_MS};
+  }
+  async commandInventory(source) {
+    const cached=source.route && source.route.expires>performance.now()?source.route.connection:undefined;
+    if(!cached)source.route=undefined;
+    let connection=cached||await this.connection(source);
+    let inventory;
+    try {
+      inventory=await hap.inventory(connection);
+    } catch (error) {
+      source.route=undefined;
+      if(!cached)throw error;
+      // Rediscover only after an unsuccessful read, before any write is sent.
+      // If the route is unchanged, return the original failure instead of retrying.
+      const next=await this.connection(source);
+      if(sameRoute(connection,next))throw error;
+      connection=next;
+      inventory=await hap.inventory(connection);
+    }
+    return {connection,inventory,fromCache:connection===cached};
+  }
   async scan(source, resolved, eventConnection) {
     try {
       const connection = eventConnection || await this.connection(source, resolved);
       const inventory = await hap.inventory(connection);
       const list = discover(inventory);
-      this.tiles?.updateSource(source.id,list);
       const summary = list.map(d => d.id + ' = ' + d.name + ' [' + d.kind + ']').join('; ');
       if (source.logged !== summary || source.lastError) {
         this.log.info('Local source ' + source.id + ': ' + (summary || '(no supported accessories)'));
@@ -230,7 +250,7 @@ class LocalAlexaRelay {
         }
       }
       source.last = fresh;
-      if(this.matterEnabled)for (const [id, selection] of source.devices) {
+      for (const [id, selection] of source.devices) {
         const uuid = this.uuid('source:' + source.id + ':' + id);
         const d = fresh.get(id);
         if (!d) {
@@ -248,14 +268,17 @@ class LocalAlexaRelay {
           await this.markAvailable(uuid,false);
         }
       }
-      if (!eventConnection) this.configureEvents(source,connection,inventory,list);
+      if (!eventConnection) {
+        this.rememberRoute(source,connection);
+        this.configureEvents(source,connection,inventory);
+      }
     } catch (e) {
+      source.route=undefined;
       this.stopEvents(source);
       if (source.lastError !== e.message) this.log.warn('Source ' + source.id + ' unavailable: ' + e.message);
       source.lastError = e.message;
       source.last.clear();
-      this.tiles?.updateSource(source.id,[]);
-      if(this.matterEnabled)for (const id of source.devices.keys()) {
+      for (const id of source.devices.keys()) {
         try { await this.markAvailable(this.uuid('source:' + source.id + ':' + id), false); } catch (err) { this.log.warn('Unable to update reachability: ' + err.message); }
       }
     }
@@ -267,14 +290,14 @@ class LocalAlexaRelay {
     source.eventTimer=undefined;
     monitor?.session?.stop();
   }
-  configureEvents(source,connection,inventory,list=[]) {
+  configureEvents(source,connection,inventory) {
     if (!this.config.liveUpdates || this.stopped) {this.stopEvents(source);return;}
     // Subscribe only to readable event-capable characteristics belonging to
     // selected, currently validated services, never to the entire bridge.
     const targets=[];
     for(const a of inventory) for(const svc of a.services || []) {
       const current=source.last.get(a.aid+'.'+svc.iid);
-      if(!current && !this.tiles?.watches(source.id,a.aid+'.'+svc.iid,list)) continue;
+      if(!current) continue;
       for(const ch of svc.characteristics || []) if(ch.perms?.includes('ev') && ch.perms?.includes('pr') && Number.isSafeInteger(ch.iid) && ch.iid>0)
         targets.push({aid:a.aid,iid:ch.iid});
     }
@@ -282,7 +305,7 @@ class LocalAlexaRelay {
     if(source.monitor?.key===key && !source.monitor.session?.closed)return;
     this.stopEvents(source);
     if(!targets.length || targets.length>2048 || (source.retryEventsAt||0)>Date.now())return;
-    const monitor={key,session:null,queued:false};
+    const monitor={key,connection,session:null,queued:false};
     source.monitor=monitor;
     try {
       const schedule=()=>{
@@ -317,15 +340,28 @@ class LocalAlexaRelay {
     const run = callback => this.enqueue(source, async () => {
       // Re-read immediately before a write. Never send a stale IID to an
       // accessory whose identity has changed since the last poll.
-      const connection = await this.connection(source);
-      const candidate = discover(await hap.inventory(connection)).find(d => d.id === device.id);
+      const {connection,inventory,fromCache}=await this.commandInventory(source);
+      const candidate = discover(inventory).find(d => d.id === device.id);
       const fresh = source.devices.get(device.id)?.lightProfile==='color' ? candidate?.advanced : candidate;
       if (!fresh || fresh.kind !== device.kind || fresh.identity !== device.identity ||
           !this.registered.get(uuid) || source.devices.get(device.id)?.expectedName !== fresh.name) {
+        source.route=undefined;
         throw Error('Selected local device is unavailable or changed');
       }
       const values = callback(fresh).map(([iid,value]) => ({aid:fresh.aid,iid,value}));
-      if (values.length) await hap.write(connection,values);
+      if (!fromCache) {
+        // A newly resolved port may invalidate the existing event subscription.
+        if (source.monitor && !sameRoute(source.monitor.connection,connection)) this.stopEvents(source);
+        this.rememberRoute(source,connection);
+      }
+      if (values.length) {
+        try { await hap.write(connection,values); }
+        catch (error) {
+          source.route=undefined;
+          // Never retry a write: a timed-out toggle could already have executed.
+          throw error;
+        }
+      }
       // Matter handles command state; the next poll reconciles the real state.
       const entry = this.registered.get(uuid);
       entry.states.clear();
@@ -415,8 +451,8 @@ class LocalAlexaRelay {
     const save = next => {
       on = !!next;
       accessory.context.on = on;
-      this.api.updatePlatformAccessories([accessory]);
       c.updateValue(on);
+      this.api.updatePlatformAccessories([accessory]);
     };
     c.updateValue(on);
     c.onGet(() => on);
