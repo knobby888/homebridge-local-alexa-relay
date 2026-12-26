@@ -1,6 +1,6 @@
 {
   "name": "homebridge-local-alexa-relay",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "description": "Opt-in local Matter bridge from existing Homebridge accessories to Alexa",
   "main": "index.js",
   "license": "MIT",

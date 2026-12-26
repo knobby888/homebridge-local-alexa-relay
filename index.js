@@ -4,7 +4,7 @@ const {Health,initHealth}=require('./lib/health');
 const {subscribe} = require('./lib/events');
 const {normalizeId, resolveBridges} = require('./lib/bridges');
 const {validateHosts, privateHost, validPin} = require('./lib/lan');
-const {discover, toPercent, clamp} = require('./lib/devices');
+const {discover, sensorTargets, toPercent, clamp} = require('./lib/devices');
 const PLUGIN = 'homebridge-local-alexa-relay';
 const PLATFORM = 'LocalAlexaRelay';
 const clean = v => typeof v === 'string' ? v.trim() : '';
@@ -159,9 +159,36 @@ class LocalAlexaRelay {
       const reading=d?.clusters[kind==='TemperatureSensor'?'temperatureMeasurement':'relativeHumidityMeasurement']?.measuredValue;
       const identity=this.registered.get(this.uuid('source:'+source.id+':'+id))?.identity||cached?.context?.identity;
       if(Number.isFinite(reading)&&(!identity||identity===d.identity)){
-        source.sensorReadings.set(id,{name:selection.name||selection.expectedName,kind,value:reading/100,lastAt:Date.now(),available:true});
-      }else source.sensorReadings.set(id,{name:selection.name||selection.expectedName,kind,value:old?.value??null,lastAt:old?.lastAt||0,available:false});
+        const snapshot={name:selection.name||selection.expectedName,kind,value:reading/100,rawValue:d.rawValue,inventoryValue:d.inventoryValue,readMode:d.readMode,lastAt:Date.now(),available:true};
+        if(old?.value===snapshot.value){snapshot.matterValue=old.matterValue;snapshot.matterCheckedAt=old.matterCheckedAt;}
+        source.sensorReadings.set(id,snapshot);
+        this.verifyMatterSensor(source,id,snapshot);
+      }else source.sensorReadings.set(id,{...old,name:selection.name||selection.expectedName,kind,value:old?.value??null,lastAt:old?.lastAt||0,available:false});
     }
+  }
+  verifyMatterSensor(source,id,snapshot) {
+    // Diagnostic readback from the local Matter endpoint. Never wait for this
+    // on the source queue or interfere with dummy switch command forwarding.
+    if(typeof this.matter.getAccessoryState!=='function')return;
+    if(snapshot.matterValue===snapshot.value&&Date.now()-snapshot.matterCheckedAt<30000)return;
+    const pending=source.matterSensorChecks||=new Set();
+    if(pending.has(id))return;
+    pending.add(id);
+    const uuid=this.uuid('source:'+source.id+':'+id);
+    const cluster=snapshot.kind==='TemperatureSensor'?'temperatureMeasurement':'relativeHumidityMeasurement';
+    Promise.resolve().then(()=>this.matter.getAccessoryState(uuid,cluster)).then(state=>{
+      const current=source.sensorReadings.get(id);
+      // A newer reading or failed source makes this readback ambiguous.
+      if(this.stopped||current!==snapshot||!current.available)return;
+      if(!Number.isInteger(state?.measuredValue))return;
+      current.matterValue=state.measuredValue/100;
+      current.matterCheckedAt=Date.now();
+      if(current.matterValue!==current.value){
+        // Retry only the local state publication on the next validated scan;
+        // never issue a command to the physical accessory.
+        this.registered.get(uuid)?.states.delete(cluster);
+      }
+    }).catch(()=>{}).finally(()=>pending.delete(id));
   }
   scheduleRecovery(source) {
     if(this.stopped||source.recoveryTimer||source.recoverQueued)return;
@@ -318,11 +345,50 @@ class LocalAlexaRelay {
     }
     return {connection,inventory,fromCache:connection===cached};
   }
+  async refreshSensorCharacteristics(source,connection,inventory) {
+    const groups=sensorTargets(inventory,source.devices);
+    if(!groups.length)return;
+    const fallback=source.directReadFallback;
+    for(const g of groups){
+      g.measurement.relayInventoryValue=g.measurement.value;
+      g.measurement.relayReadMode='inventory fallback';
+    }
+    if(fallback&&sameRoute(fallback.connection,connection)&&fallback.until>Date.now())return;
+    const targets=[...new Map(groups.flatMap(g=>[g.measurement,...g.health].map(c=>[g.aid+'.'+c.iid,{aid:g.aid,iid:c.iid}]))).values()];
+    try{
+      const batches=[];
+      for(let i=0;i<targets.length;i+=64)batches.push(hap.readCharacteristics(connection,targets.slice(i,i+64)));
+      const reads=new Map((await Promise.all(batches)).flatMap(m=>[...m]));
+      source.directReadFallback=undefined;
+      source.directReadError=undefined;
+      for(const g of groups){
+        for(const c of [g.measurement,...g.health]){
+          const r=reads.get(g.aid+'.'+c.iid);
+          c.status=r?.status??-70402;
+          c.value=r?.value;
+        }
+        // Do not publish a fresh measurement when a requested fault/active
+        // flag could not be read or the measurement itself failed.
+        if(g.health.some(c=>c.status||c.value==null))g.measurement.status=-70402;
+        g.measurement.relayReadMode='direct';
+      }
+    }catch(e){
+      if([404,405,501].includes(e.httpStatus)){
+        source.directReadFallback={connection,until:Date.now()+60000};
+        if(!fallback||!sameRoute(fallback.connection,connection))this.log.warn('Source '+source.id+': direct sensor reads unsupported; using inventory readings');
+        return;
+      }
+      if(source.directReadError!==e.message)this.log.warn('Source '+source.id+': direct sensor read failed; holding last valid reading: '+e.message);
+      source.directReadError=e.message;
+      for(const g of groups)g.measurement.status=-70402;
+    }
+  }
   async scan(source, resolved, eventConnection) {
     const begun=performance.now();source.health.lastAttemptAt=Date.now();
     try {
       const connection = eventConnection || await this.connection(source, resolved);
       const inventory = await hap.inventory(connection);
+      await this.refreshSensorCharacteristics(source,connection,inventory);
       const list = discover(inventory);
       const summary = list.map(d => d.id + ' = ' + d.name + ' [' + d.kind + ']').join('; ');
       if (source.logged !== summary || source.lastError) {

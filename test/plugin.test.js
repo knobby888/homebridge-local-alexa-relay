@@ -43,13 +43,24 @@ function context() {
 }
 
 async function mockServer(t, live=false) {
-  const eventSockets=new Set(), subscriptions=[];
-  let data = fixtures(), fail = false, writes = [], denied = false;
+  const eventSockets=new Set(), subscriptions=[], reads=[], directOverrides=new Map();
+  let data = fixtures(), fail = false, writes = [], denied = false, directStatus=200;
   const server = http.createServer((req,res)=>{
     if(req.headers.authorization!==pin){res.writeHead(470).end();return;}
     if(fail){res.writeHead(503).end();return;}
     if(req.method==='GET'&&req.url==='/accessories'){
       res.writeHead(200,{'content-type':'application/hap+json'}).end(JSON.stringify({accessories:data}));return;
+    }
+    if(req.method==='GET'&&req.url.startsWith('/characteristics?id=')){
+      const ids=new URL(req.url,'http://127.0.0.1').searchParams.get('id').split(',');
+      reads.push(ids);
+      if(directStatus!==200){res.writeHead(directStatus).end();return;}
+      const characteristics=ids.map(id=>{
+        const [aid,iid]=id.split('.').map(Number);
+        const c=data.find(a=>a.aid===aid)?.services.flatMap(s=>s.characteristics).find(c=>c.iid===iid);
+        return {aid,iid,...(directOverrides.has(id)?directOverrides.get(id):c?{value:c.value,status:c.status||0}:{status:-70402})};
+      });
+      res.writeHead(characteristics.some(c=>c.status)?207:200).end(JSON.stringify({characteristics}));return;
     }
     if(req.method==='PUT'&&req.url==='/characteristics'){
       let body=''; req.on('data',x=>body+=x);req.on('end',()=>{
@@ -73,7 +84,7 @@ async function mockServer(t, live=false) {
   });
   await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
   t.after(()=>new Promise(resolve=>{for(const socket of eventSockets)socket.destroy();server.close(resolve);}));
-  return {port:server.address().port,pin,writes,subscriptions,eventSockets,
+  return {port:server.address().port,pin,writes,subscriptions,eventSockets,reads,directOverrides,set directStatus(v){directStatus=v;},
     event(values){const body=JSON.stringify({characteristics:values});const packet='EVENT/1.0 200 OK\r\nContent-Type: application/hap+json\r\nContent-Length: '+Buffer.byteLength(body)+'\r\n\r\n'+body;for(const socket of eventSockets){socket.write(packet.slice(0,17));socket.write(packet.slice(17));}},
     get data(){return data},set data(v){data=v},set fail(v){fail=v},set denied(v){denied=v}};
 }
@@ -841,4 +852,81 @@ test('five-second temperature fallback really updates with live events disabled'
   assert.equal(c.state.get(key)?.measuredValue,2436);
   assert.equal(s.writes.length,0);
   t.diagnostic('Temperature fallback updated after '+(Date.now()-started)+' ms with general refresh at 120 seconds.');
+});
+
+test('live direct sensor reading wins over differing inventory, preserving precision and IDs',async t=>{
+  const s=await mockServer(t),c=context();
+  s.directOverrides.set('2.12',{value:20.55});
+  s.directOverrides.set('2.15',{value:51.04});
+  const p=new LocalAlexaRelay(c.log,{sources:[{id:'room',port:s.port,pin,devices:[{deviceId:'2.11',expectedName:'Room temperature'},{deviceId:'2.14',expectedName:'Kitchen Lamp'},{deviceId:'2.20',expectedName:'Kitchen Lamp'}]}]},c.api);
+  t.after(()=>c.events.emit('shutdown'));
+  await p.start();
+  const source=p.config.sources[0],uuid=p.uuid('source:room:2.11');
+  assert.deepEqual(s.reads,[['2.12','2.15']]);
+  assert.equal(c.state.get(uuid+':temperatureMeasurement').measuredValue,2055);
+  assert.equal(source.sensorReadings.get('2.11').rawValue,20.55);
+  assert.equal(source.sensorReadings.get('2.11').inventoryValue,20.25);
+  assert.equal(source.sensorReadings.get('2.11').readMode,'direct');
+  assert.equal(c.state.get(p.uuid('source:room:2.14')+':relativeHumidityMeasurement').measuredValue,5104);
+  s.directOverrides.set('2.12',{value:-3.47});
+  await p.scan(source);
+  assert.equal(c.state.get(uuid+':temperatureMeasurement').measuredValue,-347);
+  assert.equal(source.sensorReadings.get('2.11').value,-3.47);
+  s.directOverrides.set('2.12',{status:-70402});
+  await p.scan(source);
+  assert.equal(source.sensorReadings.get('2.11').available,false);
+  assert.equal(source.sensorReadings.get('2.11').value,-3.47);
+  assert.equal(c.state.get(uuid+':bridgedDeviceBasicInformation').reachable,false);
+  assert.equal(source.last.has('2.20'),true);
+  assert.equal(source.health.state,'online');
+  s.directOverrides.set('2.12',{value:19.876});
+  await p.scan(source);
+  assert.equal(c.state.get(uuid+':temperatureMeasurement').measuredValue,1988);
+  assert.equal(source.sensorReadings.get('2.11').rawValue,19.876);
+  assert.equal(source.sensorReadings.get('2.11').available,true);
+  assert.equal(c.removed.length,0);
+  assert.equal(s.writes.length,0);
+});
+
+test('direct read failure keeps sensor stale; explicitly unsupported route uses labelled inventory fallback',async t=>{
+  const s=await mockServer(t),c=context();
+  const p=new LocalAlexaRelay(c.log,{sources:[{id:'room',port:s.port,pin,devices:[{deviceId:'2.11',expectedName:'Room temperature'}]}]},c.api);
+  t.after(()=>c.events.emit('shutdown'));
+  await p.start();
+  const source=p.config.sources[0];
+  s.directStatus=503;s.data[0].services[2].characteristics[0].value=21.4;
+  await p.scan(source);
+  assert.equal(source.sensorReadings.get('2.11').available,false);
+  assert.equal(source.sensorReadings.get('2.11').value,20.25);
+  s.directStatus=404;
+  await p.scan(source);
+  assert.equal(source.sensorReadings.get('2.11').value,21.4);
+  assert.equal(source.sensorReadings.get('2.11').readMode,'inventory fallback');
+  const count=s.reads.length;
+  await p.scan(source);
+  assert.equal(s.reads.length,count);
+  source.directReadFallback.until=0;
+  s.directStatus=200;s.directOverrides.set('2.12',{value:21.1});
+  await p.scan(source);
+  assert.equal(source.sensorReadings.get('2.11').value,21.1);
+  assert.equal(source.sensorReadings.get('2.11').readMode,'direct');
+});
+
+test('Matter readback is diagnostic, and a mismatch retries the local publish only',async t=>{
+  const s=await mockServer(t),c=context();
+  let wrong=true;
+  c.api.matter.getAccessoryState=async(uuid,cluster)=>wrong?{measuredValue:1995}:c.state.get(uuid+':'+cluster);
+  const p=new LocalAlexaRelay(c.log,{sources:[{id:'room',port:s.port,pin,devices:[{deviceId:'2.11',expectedName:'Room temperature'}]}]},c.api);
+  t.after(()=>c.events.emit('shutdown'));
+  await p.start();
+  await new Promise(resolve=>setImmediate(resolve));
+  const source=p.config.sources[0];
+  assert.equal(source.sensorReadings.get('2.11').matterValue,19.95);
+  const updates=c.updates.filter(x=>x.name==='temperatureMeasurement').length;
+  wrong=false;
+  await p.scan(source);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(source.sensorReadings.get('2.11').matterValue,20.25);
+  assert.equal(c.updates.filter(x=>x.name==='temperatureMeasurement').length,updates+1);
+  assert.equal(s.writes.length,0);
 });

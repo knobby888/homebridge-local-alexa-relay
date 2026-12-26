@@ -187,6 +187,9 @@
           const value=Number.isFinite(sensor.value)?sensor.value.toFixed(2)+(sensor.kind==='TemperatureSensor'?' °C':'%'):'—';
           const fresh=!stale&&src.state==='online'&&sensor.available&&age!==null&&age<=Math.max(15,2*(src.pollSeconds||5)+5);
           card.append(el('div',sensor.name+': '+value+' · '+(fresh?'last read '+age+'s ago':'stale / unavailable'+(age!==null?' · last read '+age+'s ago':'')),fresh?'small':'small text-warning'));
+          const raw=v=>Number.isFinite(v)?String(v):'—';
+          card.append(el('div','Source ('+(sensor.readMode||'unknown')+'): '+raw(sensor.rawValue)+' · Inventory: '+raw(sensor.inventoryValue)+' · Sent to Matter: '+raw(sensor.value)+' · Matter readback: '+raw(sensor.matterValue),'small text-muted'));
+          if(fresh&&Number.isFinite(sensor.matterValue)&&sensor.matterValue!==sensor.value)card.append(el('div','Local Matter value differs; retrying publication on next refresh.','small text-warning'));
         }
         list.append(card);
       }

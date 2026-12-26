@@ -1,6 +1,6 @@
 # Local Alexa Relay for Homebridge
 
-Experimental **v0.4.1**, for Homebridge **2.6.x (or compatible 2.x newer versions)**. No extra cloud service, Alexa skill, account, API key, subscription, or external discovery service. Alexa itself still uses Amazon's services for voice processing and may require internet for setup. Device commands from the Matter bridge are routed locally.
+Experimental **v0.4.2**, for Homebridge **2.6.x (or compatible 2.x newer versions)**. No extra cloud service, Alexa skill, account, API key, subscription, or external discovery service. Alexa itself still uses Amazon's services for voice processing and may require internet for setup. Device commands from the Matter bridge are routed locally.
 
 ## Which devices?
 
@@ -21,7 +21,7 @@ Alexa's support for individual Matter device types and commissioning may vary by
 Copy the supplied npm tarball to the Homebridge host, then from the shell in the directory containing it:
 
 ```sh
-npm install --prefix /var/lib/homebridge ./homebridge-local-alexa-relay-0.4.1.tgz
+npm install --prefix /var/lib/homebridge ./homebridge-local-alexa-relay-0.4.2.tgz
 ```
 
 The command above is for the Homebridge Raspberry Pi APT image and should be run as the Homebridge service user in its terminal. Use the administrative install method appropriate for your Homebridge environment (in Docker, install inside the container or use the UI terminal). Restart Homebridge. Locate Local Alexa Relay in Plugins; use its settings form or add its platform configuration to the existing `platforms` array. Do not overwrite your entire config.json.
@@ -81,6 +81,12 @@ For manual setup only:
 5. Repeat for additional sources or devices. Do **not** select any devices created by this plugin itself. Keep IDs unchanged across edits.
 
 The plugin subscribes to readable event-capable characteristics on selected services (enabled by default in v0.2.4). HAP notifications trigger a short coalesced, validated inventory refresh on the already-approved connection. If events are unsupported, rejected, or disconnected, periodic polling (default every 10 seconds) continues and the subscription is retried after a short cooldown. Actual latency varies and brief transitions may be coalesced or missed; keep native notifications for alarms. The plugin synchronizes real state to Matter and revalidates device identity before every write. It does not perform cloud discovery or change any source pairing. Source timeouts retain existing Matter endpoint IDs; source recovery needs no re-pair. HAP write errors are returned to the Matter controller rather than treated as success. Very large bridges may benefit from a longer polling interval (up to 120 seconds).
+
+### Exact sensor readings (v0.4.2)
+
+Selected temperature and humidity sensors are read directly using the source bridge's local HAP characteristic endpoint, including readable health flags. The inventory still validates selected accessory identity. The direct reading is used without offsets, averaging or display rounding; Matter represents values as integers in hundredths of a degree / percent (e.g. 20.25 °C = 2025). Only values finer than Matter's native resolution require nearest-hundredth encoding.
+
+**Refresh health** shows the last raw source value, the original inventory value, the read method, the value submitted to Matter, and (where Homebridge provides the API) the local Matter endpoint readback. A confirmed mismatch retries state publication on the next validated scan without physical-device commands. These are local diagnostics, not a reading from the Alexa app. If the source and published value agree but Alexa differs, the controller may be displaying an older or differently formatted reading. Failed direct reads retain the last valid value and mark the sensor unavailable; sources explicitly not supporting direct reads use labelled inventory fallback and retry direct reads after a cooldown. Direct sensor reads have a separate two-second deadline and are not added to the switch command path. Existing settings and endpoint IDs are retained.
 
 ### Faster settings and sensor freshness (v0.4.1)
 
