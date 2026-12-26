@@ -26,6 +26,38 @@
       }
     });
   }
+  const tabs=['network','add','selected','health','advanced'];
+  const changedHosts=new Set();
+  function showTab(name,focus=false) {
+    for(const tab of tabs){
+      const active=tab===name, control=$('tab-'+tab);
+      $('panel-'+tab).hidden=!active;
+      control.setAttribute('aria-selected',String(active));
+      control.tabIndex=active?0:-1;
+      control.classList.toggle('btn-primary',active);
+      control.classList.toggle('btn-outline-secondary',!active);
+      if(active&&focus)control.focus();
+    }
+    if(name==='health')void refreshHealth();
+  }
+  function discoveryStatus(text){
+    $('status').textContent=text;
+    $('network-status').textContent=text;
+  }
+  function updateConnectionSummary(){
+    const status=host=>{
+      if(!scanned)return busy?'Waiting for live discovery…':'Not checked — refresh to retry';
+      if(changedHosts.has(host))return 'Refresh to check changes';
+      const count=items.filter(i=>(i.host||'')===host).length;
+      return count?count+' compatible '+(count===1?'accessory':'accessories')+' found':'No compatible accessories found';
+    };
+    $('local-connection-status').textContent=status('');
+    for(const node of $('approved-hosts').querySelectorAll('[data-connection-host]'))node.textContent=status(node.dataset.connectionHost);
+  }
+  function discoveryBusy(value){
+    $('refresh').disabled=value;
+    $('refresh-hosts').disabled=value;
+  }
   const checked = new Set();
   // Stable across search and refresh, including equal HAP IDs on different Pis.
   // Include the original name so a renamed service requires a fresh selection.
@@ -71,12 +103,16 @@
   function renderSelected() {
     const list = $('selected'); const active=document.activeElement;
     const editing=list.contains(active)&&active?.dataset?.selectionKey?{key:active.dataset.selectionKey,value:active.value,start:active.selectionStart,end:active.selectionEnd}:null;
-    list.replaceChildren(); let n = 0,restore;
+    list.replaceChildren(); let n = 0,visible=0,restore;
+    const query=$('selected-search').value.trim().toLowerCase().split(/\s+/);
     for (const source of config.sources || []) {
       for (const d of source.devices || []) {
         n++;
         const match = items.find(i => i.deviceId === d.deviceId && i.name === d.expectedName &&
           relayConfig.sameSource(source,i));
+        const haystack=[d.expectedName,d.name,source.host,source.id,match?.hostName,match?.bridgeName,match?.type,d.deviceId].join(' ').toLowerCase();
+        if(!query.every(word=>haystack.includes(word)))continue;
+        visible++;
         const card = el('div', undefined, 'border rounded p-2 mb-2');
         const row = el('div', undefined, 'd-flex justify-content-between align-items-center mb-1');
         row.append(el('strong',d.expectedName),button('Remove',() => {
@@ -90,11 +126,15 @@
         inp.dataset.selectionKey=JSON.stringify([source.id,d.deviceId]);
         inp.value = d.name || ''; if(editing?.key===inp.dataset.selectionKey){inp.value=editing.value;restore=inp;} inp.placeholder = d.expectedName; inp.setAttribute('aria-label','Alexa name for '+d.expectedName);
         inp.addEventListener('change',() => { d.name = inp.value.trim(); change(); });
-        card.append(inp); list.append(card);
+        const aliasLabel=el('label',undefined,'small text-muted mb-0 d-block');
+        aliasLabel.append(el('span','Alexa name (optional)'),inp);
+        card.append(aliasLabel); list.append(card);
       }
     }
     $('count').textContent = '(' + n + ')';
-    if (!n) list.append(el('p','No accessories selected.','text-muted small'));
+    $('nav-count').textContent = '(' + n + ')';
+    if (!n) list.append(el('p','No accessories selected. Use Add devices to get started.','text-muted small'));
+    else if(!visible) list.append(el('p','No selected accessories match your search.','text-muted small'));
     if(restore){restore.focus();restore.setSelectionRange(editing.start,editing.end);}
   }
   function validIP(ip) {
@@ -105,12 +145,14 @@
   }
   const validPIN = pin => /^\d{3}-\d{2}-\d{3}$/.test(pin);
   function invalidateHost(host) {
+    changedHosts.add(host);
     items = items.filter(i => i.host !== host);
     if(busy)refreshAgain=true;
     renderChoices(); renderSelected();
   }
   function renderHosts(refreshCards=true) {
     const picker = $('host-candidate');
+    const previous=picker.value;
     picker.replaceChildren();
     const placeholder = el('option','Pick a host or enter its IP below'); placeholder.value=''; picker.append(placeholder);
     const groups = new Map();
@@ -121,8 +163,10 @@
     for (const [host,cs] of groups) {
       const o=el('option',host+' — '+cs.map(c=>c.name).join(', ')); o.value=host; picker.append(o);
     }
-    if(!refreshCards)return;
+    if(groups.has(previous))picker.value=previous;
+    if(!refreshCards){updateConnectionSummary();return;}
     const list=$('approved-hosts'); list.replaceChildren();
+    if(!(config.remoteHosts||[]).length)list.append(el('p','No remote hosts approved.','small text-muted'));
     for (const h of config.remoteHosts || []) {
       const card=el('div',undefined,'border rounded p-2 mb-3');
       const row=el('div',undefined,'d-flex justify-content-between align-items-center');
@@ -134,13 +178,17 @@
         config.remoteHosts=config.remoteHosts.filter(x=>x!==h);
         invalidateHost(h.host); change(); renderHosts();
       }));
-      card.append(row,el('p','Manual HAP ports / per-bridge PIN overrides','small text-muted mt-2 mb-1'));
+      const manual=el('details',undefined,'mt-2');
+      manual.append(el('summary','Manual ports / bridge PINs ('+(h.bridges||[]).length+')','small'));
+      const connectionStatus=el('div',undefined,'small text-muted mt-1');
+      connectionStatus.dataset.connectionHost=h.host;
+      card.append(row,connectionStatus,manual);
       for (const b of h.bridges || []) {
         const part=el('div',undefined,'d-flex justify-content-between align-items-center mb-1');
         part.append(el('span',(b.name || 'Port')+' '+b.port+(b.pin?' · PIN override':''),'small'),button('Remove',()=>{
           h.bridges=h.bridges.filter(x=>x!==b);
           invalidateHost(h.host); change(); renderHosts();
-        })); card.append(part);
+        })); manual.append(part);
       }
       const port=el('input',undefined,'form-control form-control-sm mb-1'); port.type='number';port.min=1;port.max=65535;port.placeholder='HAP port (not UI port)';port.setAttribute('aria-label','Manual HAP port for '+h.host);
       const pin=el('input',undefined,'form-control form-control-sm mb-1');pin.type='password';pin.placeholder='Optional bridge PIN override';pin.autocomplete='off';pin.setAttribute('aria-label','Bridge PIN override for '+h.host);
@@ -161,11 +209,12 @@
         h.bridges=h.bridges.filter(b=>b.port!==n && (!bridgeId||b.bridgeId!==bridgeId));h.bridges.push(entry);
         change(); invalidateHost(h.host); renderHosts();
       });
-      card.append(port,pin,name,id,add);list.append(card);
+      manual.append(el('p','Use a fixed HAP port only if automatic discovery fails or a child bridge uses a different PIN.','small text-muted mt-2 mb-1'),port,pin,name,id,add);list.append(card);
     }
+    updateConnectionSummary();
   }
   async function refreshHealth(){
-    const list=$('health'),btn=$('refresh-health');btn.disabled=true;
+    const list=$('health'),btn=$('refresh-health');if(btn.disabled)return;btn.disabled=true;
     try{
       const data=await homebridge.request('/health',{});
       list.replaceChildren();
@@ -197,8 +246,8 @@
   }
   async function refresh(first=false) {
     if (busy) {refreshAgain=true;return;}
-    busy = true; scanned=false; renderChoices(); $('refresh').disabled = true; $('status').textContent = 'Scanning local bridges in the background…';
-    $('warnings').replaceChildren();
+    busy = true; scanned=false; renderChoices(); discoveryBusy(true); discoveryStatus('Scanning local bridges in the background…');
+    $('warnings').replaceChildren();$('network-warnings').replaceChildren();updateConnectionSummary();
     const approved=JSON.parse(JSON.stringify(config.remoteHosts||[]));
     const sameApprovals=()=>JSON.stringify(config.remoteHosts||[])===JSON.stringify(approved);
     let completed=false;
@@ -208,7 +257,7 @@
         if(completed||!busy||!sameApprovals()||!cached||!Array.isArray(cached.items))return;
         items=cached.items.filter(i=>!i.host||approved.some(h=>h.host===i.host));
         candidates=cached.candidates||[];
-        $('status').textContent='Last scan: '+items.length+' accessories · refreshing in background…';
+        discoveryStatus('Last scan: '+items.length+' accessories · refreshing in background…');
         renderHosts(false);renderChoices();
       }).catch(()=>{});
     }
@@ -217,17 +266,18 @@
       completed=true;
       if(!sameApprovals()){refreshAgain=true;return;}
       items=result.items.filter(i=>!i.host||approved.some(h=>h.host===i.host));
-      candidates=result.candidates||[];scanned=true;
-      $('status').textContent=items.length+' compatible accessories · '+result.bridgeCount+' configured bridges';
-      for(const e of result.errors)$('warnings').append(el('div',e.bridgeName+': '+e.message));
+      candidates=result.candidates||[];scanned=true;changedHosts.clear();
+      discoveryStatus(items.length+' compatible accessories · '+result.bridgeCount+' configured bridges');
+      for(const e of result.errors){const message=e.bridgeName+': '+e.message;$('warnings').append(el('div',message));$('network-warnings').append(el('div',message));}
       if(!items.length)$('warnings').append(el('p','Check that source Homebridge bridges are running with UI accessory control enabled.'));
       renderHosts(false);renderSelected();
     }catch(e){
       completed=true;
-      $('status').textContent='Discovery failed. Existing selections have not changed. Refresh to retry.';
-      $('warnings').append(el('p',e?.message||'Check Homebridge logs and try Refresh again.'));
+      discoveryStatus('Discovery failed. Existing selections have not changed. Refresh to retry.');
+      const message=e?.message||'Check Homebridge logs and try Refresh again.';
+      $('warnings').append(el('p',message));$('network-warnings').append(el('p',message));
     }finally{
-      busy=false;$('refresh').disabled=false;
+      busy=false;discoveryBusy(false);updateConnectionSummary();
       renderChoices();
       if(refreshAgain){refreshAgain=false;void refresh();}
     }
@@ -271,7 +321,21 @@
       else config.remoteHosts.push({host,pin,name,bridges:[]});
       $('host-pin').value=''; change(); invalidateHost(host); renderHosts(); refresh();
     });
+    for(const [i,tab] of tabs.entries()){
+      const control=$('tab-'+tab);
+      control.addEventListener('click',()=>showTab(tab));
+      control.addEventListener('keydown',e=>{
+        const target=e.key==='ArrowRight'?(i+1)%tabs.length:e.key==='ArrowLeft'?(i+tabs.length-1)%tabs.length:e.key==='Home'?0:e.key==='End'?tabs.length-1:null;
+        if(target!==null){e.preventDefault();showTab(tabs[target],true);}
+      });
+    }
+    $('open-network').addEventListener('click',()=>showTab('network',true));
+    $('connections-next').addEventListener('click',()=>showTab('add',true));
+    $('open-selected').addEventListener('click',()=>showTab('selected',true));
+    $('open-add').addEventListener('click',()=>showTab('add',true));
     $('refresh').addEventListener('click',()=>refresh());
+    $('refresh-hosts').addEventListener('click',()=>refresh());
+    $('selected-search').addEventListener('input',renderSelected);
     $('refresh-health').addEventListener('click',refreshHealth);
     $('search').addEventListener('input',renderChoices);
     $('select-visible').addEventListener('click',()=>{
@@ -286,10 +350,12 @@
         if (checked.has(keyOf(item)) && relayConfig.addDevice(config,item)) added++;
       }
       checked.clear();
-      if (added) change();
+      if (added) {change(); $('add-result').textContent=added+' '+(added===1?'accessory':'accessories')+' added. Save and restart to apply.';}
       renderChoices(); renderSelected();
     });
-    renderHosts(); renderChoices(); renderSelected(); void refresh(true);
+    renderHosts(); renderChoices(); renderSelected();
+    showTab((config.sources||[]).some(s=>s.devices?.length)?'selected':'network');
+    void refresh(true);
   } catch (e) {
     $('status').textContent = 'Unable to load settings: ' + (e?.message || 'unknown error');
   }
