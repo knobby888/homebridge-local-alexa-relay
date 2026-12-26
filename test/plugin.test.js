@@ -103,7 +103,7 @@ test('empty source is opt-in and malformed settings fail safely',()=>{
   assert.equal(validateConfig({sources:[{id:'main',port:1234,pin}]}).sources[0].devices.size,0);
   assert.throws(()=>validateConfig({sources:[{id:'main',port:-1,pin}]}));
   assert.throws(()=>validateConfig({sources:[{id:'main',port:1234,pin,devices:[{deviceId:'2.8'}]}]}));
-  assert.throws(()=>validateConfig({relays:[{id:'bad id',name:'X'}]}));
+  assert.equal(validateConfig({relays:[{id:'bad id',name:'X'}]}).relays,undefined);
 });
 
 test('local HAP requests and write failure handling',async t=>{
@@ -154,36 +154,38 @@ test('failed source retains cached selection, explicit removal cleans only stale
   assert.equal(c.definitions.size,0);
 });
 
-test('native relay synchronizes HomeKit switch, Matter commands, and persisted context',async t=>{
-  const c=context(), chars={On:'On',Name:'Name'}, access=[];
-  class Switch {
-    setCharacteristic(){return this}
-    getCharacteristic(){return this.characteristic ||= {value:false,updateValue(v){this.value=v;return this},onGet(fn){this.get=fn;return this},onSet(fn){this.set=fn;return this}}}
-  }
-  class Accessory {
-    constructor(name,UUID){this.displayName=name;this.UUID=UUID;this.context={}}
-    getService(){return this.service}
-    addService(){return this.service=new Switch()}
-  }
-  Object.assign(c.api.hap,{Service:{Switch},Characteristic:chars});
-  Object.assign(c.api,{platformAccessory:Accessory,registerPlatformAccessories(_p,_pl,list){access.push(...list)},updatePlatformAccessories(){},unregisterPlatformAccessories(){}});
-  const p=new LocalAlexaRelay(c.log,{relays:[{id:'lamp',name:'Lamp Relay'}]},c.api);
+test('obsolete built-in relays are removed while selected external dummy switches keep their IDs',async t=>{
+  const c=context(),child=await mockServer(t);
+  child.data=namedSwitch('Existing Dummy');
+  const p=new LocalAlexaRelay(c.log,{sources:[{id:'dummy',port:child.port,pin,devices:[{deviceId:'2.8',expectedName:'Existing Dummy',name:'Existing Alexa Lamp'}]}],relays:[{id:'lamp',name:'Obsolete built-in relay'}]},c.api);
   t.after(()=>c.events.emit('shutdown'));
+  const selected={UUID:p.uuid('source:dummy:2.8'),context:{identity:discover(child.data)[0].identity,kind:'OnOffOutlet'}};
+  const removedMatter={UUID:p.uuid('relay:lamp'),context:{identity:'relay:lamp',kind:'OnOffOutlet'}};
+  const oldHap={UUID:p.uuid('hap-relay:lamp'),context:{relayId:'lamp',on:true}};
+  const removedHap=[];
+  c.api.unregisterPlatformAccessories=(_p,_pl,items)=>removedHap.push(...items);
+  p.configureAccessory(oldHap);
+  p.configureMatterAccessory(selected);p.configureMatterAccessory(removedMatter);
   await p.start();
-  const d=[...c.definitions.values()][0], a=access[0], char=a.service.getCharacteristic();
-  assert.equal(char.get(),false);
+  assert.deepEqual(c.removed,[removedMatter]);
+  assert.deepEqual(removedHap,[oldHap]);
+  assert.equal(c.definitions.size,1);
+  const d=c.definitions.get(selected.UUID);
+  assert.equal(d.displayName,'Existing Alexa Lamp');
   await d.handlers.onOff.on();
-  assert.equal(char.get(),true); assert.equal(char.value,true);assert.equal(a.context.on,true);
-  await char.set(false);
-  assert.deepEqual(c.state.get(d.UUID+':onOff'),{onOff:false});
-  await char.set(true);
-  assert.equal(a.context.on,true);
-  const restart=new LocalAlexaRelay(c.log,{relays:[{id:'lamp',name:'Lamp Relay'}]},c.api);
-  restart.configureAccessory(a);
-  restart.configureMatterAccessory(d);
-  await restart.start();
-  assert.equal(a.service.getCharacteristic().get(),true);
-  assert.deepEqual(c.state.get(d.UUID+':onOff'),{onOff:true});
+  assert.deepEqual(child.writes,[{aid:2,iid:9,value:true}]);
+  assert.equal(p.config.relays,undefined);
+});
+
+test('Matter-only bridge works with legacy relay settings, without creating HAP accessories',async t=>{
+  const s=await mockServer(t),c=context();
+  c.api.isHapEnabled=()=>false;
+  c.api.unregisterPlatformAccessories=()=>assert.fail('Must not unregister HAP when disabled');
+  const p=new LocalAlexaRelay(c.log,{sources:[{id:'main',port:s.port,pin,devices:[{deviceId:'2.8',expectedName:'Kitchen Lamp'}]}],relays:[{id:'old',name:'Old Relay'}]},c.api);
+  t.after(()=>c.events.emit('shutdown'));
+  p.configureAccessory({UUID:p.uuid('hap-relay:old')});
+  await p.start();
+  assert.equal(c.definitions.size,1);
 });
 
 const fs = require('node:fs/promises');
@@ -644,4 +646,92 @@ test('removed tile configuration is ignored and only obsolete relay-plugin tile 
   assert.equal(p.config.pollMs,15000);
   assert.equal(p.config.liveUpdates,false);
   assert.equal(p.config.tiles,undefined);
+});
+
+test('offline source self-heals without waiting for the configured 120-second poll',async t=>{
+  const s=await mockServer(t),c=context();
+  s.fail=true;
+  const p=new LocalAlexaRelay(c.log,{pollSeconds:120,sources:[{id:'main',port:s.port,pin,devices:[{deviceId:'2.8',expectedName:'Kitchen Lamp'}]}]},c.api);
+  t.after(()=>c.events.emit('shutdown'));
+  await p.start();
+  const src=p.config.sources[0];
+  assert.equal(src.health.state,'offline');assert.ok(src.recoveryTimer);
+  s.fail=false;
+  const until=Date.now()+5000;
+  while(src.health.state!=='online'&&Date.now()<until)await new Promise(r=>setTimeout(r,25));
+  assert.equal(src.health.state,'online');assert.equal(src.health.recoveries,1);
+  assert.equal(c.definitions.size,1);assert.equal(s.writes.length,0);
+});
+
+test('one stalled scan does not stop subsequent polls of another source; watchdog never duplicates a queued scan',async t=>{
+  const one=await mockServer(t),two=await mockServer(t),c=context();
+  const p=new LocalAlexaRelay(c.log,{sources:[{id:'one',port:one.port,pin,devices:[{deviceId:'2.8',expectedName:'Kitchen Lamp'}]},{id:'two',port:two.port,pin,devices:[{deviceId:'2.8',expectedName:'Kitchen Lamp'}]}]},c.api);
+  t.after(()=>c.events.emit('shutdown'));await p.start();
+  const original=p.scan.bind(p);let release,scans=0;
+  p.scan=async source=>{if(source.id==='one')await new Promise(r=>release=r);else scans++;return original(source);};
+  const first=p.cycle();
+  try{
+    await new Promise(r=>setImmediate(r));
+    await p.config.sources[1].queue;await new Promise(r=>setImmediate(r));
+    assert.equal(scans,1);
+    await p.cycle();assert.equal(scans,2);
+    p.watchdog(Date.now()+60000);
+    assert.equal(p.config.sources[0].health.state,'stale');
+    assert.equal(p.config.sources[0].recoveryTimer,undefined);
+    assert.ok(p.config.sources[0].pollQueued);
+  }finally{release();await first;}
+});
+
+test('command readback observes actual switch state without replaying momentary or failed writes',async t=>{
+  const s=await mockServer(t),c=context();
+  s.data=namedSwitch('Dummy');
+  const p=new LocalAlexaRelay(c.log,{sources:[{id:'dummy',port:s.port,pin,devices:[{deviceId:'2.8',expectedName:'Dummy'}]}]},c.api);
+  t.after(()=>c.events.emit('shutdown'));await p.start();
+  const src=p.config.sources[0],d=[...c.definitions.values()][0];
+  await d.handlers.onOff.on();
+  assert.equal(src.health.successful,1);
+  await p.scan(src);
+  assert.equal(src.health.confirmed,1);
+  await d.handlers.onOff.off();
+  // Simulate a reset or another controller changing a dummy before readback.
+  s.data[0].services[1].characteristics[0].value=true;
+  await p.scan(src);
+  assert.equal(src.health.unconfirmed,1);
+  assert.equal(s.writes.length,2);
+  s.denied=true;
+  await assert.rejects(d.handlers.onOff.on(),/refused/);
+  assert.equal(src.health.failed,1);assert.equal(s.writes.length,3);
+  assert.equal(src.health.confirmed,1);
+});
+
+test('local health snapshot is credential-free and marks stopped relay',async t=>{
+  const storage=await fs.mkdtemp(path.join(os.tmpdir(),'relay-health-'));
+  const s=await mockServer(t),c=context();c.api.user={storagePath:()=>storage};
+  const p=new LocalAlexaRelay(c.log,{sources:[{id:'main',port:s.port,pin,devices:[{deviceId:'2.8',expectedName:'Kitchen Lamp'}]}]},c.api);
+  try{
+    await p.start();
+    await p.health.pending;p.health.publish();await p.health.pending;
+    const {readHealth}=require('../lib/health');const data=await readHealth(storage);
+    assert.equal(data.sources[0].state,'online');
+    assert.equal(data.sources[0].selected,1);
+    assert.equal(JSON.stringify(data).includes(pin),false);
+    c.events.emit('shutdown');await p.health.pending;
+    assert.equal((await readHealth(storage)).stopped,true);
+  }finally{c.events.emit('shutdown');await p.health.pending;await fs.rm(storage,{recursive:true,force:true});}
+});
+
+test('2000 alternating dummy-switch commands preserve order, identity and exact write count',async t=>{
+  const s=await mockServer(t),c=context();s.data=namedSwitch('Stress Dummy');
+  const p=new LocalAlexaRelay(c.log,{sources:[{id:'dummy',port:s.port,pin,devices:[{deviceId:'2.8',expectedName:'Stress Dummy'}]}]},c.api);
+  t.after(()=>c.events.emit('shutdown'));await p.start();
+  const d=[...c.definitions.values()][0],src=p.config.sources[0];
+  const started=performance.now();
+  for(let i=0;i<2000;i++)await (i%2?d.handlers.onOff.off():d.handlers.onOff.on());
+  await p.scan(src);
+  assert.equal(s.writes.length,2000);
+  assert.ok(s.writes.every((v,i)=>v.iid===9&&v.value===(i%2===0)));
+  assert.equal(src.health.successful,2000);
+  assert.equal(src.health.failed,0);
+  assert.equal(c.definitions.size,1);assert.equal(c.removed.length,0);
+  t.diagnostic('2000 mock LAN commands in '+((performance.now()-started)/1000).toFixed(2)+' seconds.');
 });

@@ -84,26 +84,6 @@
           }
         }
       },
-      "relays": {
-        "title": "Apple Home automation relays",
-        "type": "array",
-        "items": {
-          "type": "object",
-          "properties": {
-            "id": {
-              "title": "Stable relay ID",
-              "type": "string",
-              "pattern": "^[A-Za-z0-9_-]{1,48}$",
-              "required": true
-            },
-            "name": {
-              "title": "Relay name",
-              "type": "string",
-              "required": true
-            }
-          }
-        }
-      },
       "remoteHosts": {
         "title": "Approved remote hosts",
         "type": "array",

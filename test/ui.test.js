@@ -32,7 +32,8 @@ test('settings UI searches, adds, renames, refreshes and removes without losing 
   assert.equal(saved[0].sources[0].id,'legacy');
   assert.equal(saved[0].sources[1].devices[0].name,'');
   assert.equal(saved[0].sources[1].devices[0].expectedName,'Dummy switch');
-  assert.equal(saved[0].relays[0].id,'native');
+  assert.equal(saved[0].relays,undefined);
+  assert.equal($('add-relay'),null);
   assert.equal(saved[0]._bridge.username,old[0]._bridge.username);
   assert.equal($('device').querySelectorAll('input[type=checkbox]').length,0);
   const alias=$('selected').querySelectorAll('input')[1];
@@ -129,14 +130,14 @@ test('bulk checklist preserves ticks across searches, drops stale ticks and adds
   $('add').click();await tick();assert.equal(updates,1);
 });
 
-test('settings remove only obsolete integrated tiles while retaining all existing fields',async t=>{
+test('settings remove only obsolete integrated tiles and relays while retaining all other fields',async t=>{
   const dom=new JSDOM(fs.readFileSync(path.join(dir,'index.html'),'utf8'),{runScripts:'outside-only'});
   t.after(()=>dom.window.close());
   const w=dom.window;
-  const old={platform:'LocalAlexaRelay',name:'Relay',_bridge:{username:'AA:BB:CC:00:00:03'},pollSeconds:15,liveUpdates:false,startupDelay:5,remoteHosts:[{host:'192.168.10.20',pin:'234-56-789'}],sources:[{id:'legacy',port:12345,pin:'234-56-789',devices:[{deviceId:'2.8',expectedName:'Dummy',name:'Fake Light'}]}],relays:[{id:'native',name:'Existing relay'}]};
+  const old={platform:'LocalAlexaRelay',name:'Relay',_bridge:{username:'AA:BB:CC:00:00:03'},pollSeconds:15,liveUpdates:false,startupDelay:5,remoteHosts:[{host:'192.168.10.20',pin:'234-56-789'}],sources:[{id:'legacy',port:12345,pin:'234-56-789',devices:[{deviceId:'2.8',expectedName:'Dummy',name:'Fake Light'}]}]};
   let saved;
   w.homebridge={
-    getPluginConfig:async()=>[{...JSON.parse(JSON.stringify(old)),tiles:[{id:'old-tile',name:'Old tile'}]}],
+    getPluginConfig:async()=>[{...JSON.parse(JSON.stringify(old)),tiles:[{id:'old-tile',name:'Old tile'}],relays:[{id:'native',name:'Existing relay'}]}],
     request:async()=>({items:[],errors:[],bridgeCount:0}),
     updatePluginConfig:async blocks=>{saved=JSON.parse(JSON.stringify(blocks));},
     disableSaveButton(){},enableSaveButton(){},toast:{error(msg){throw Error(msg);}}
@@ -146,4 +147,15 @@ test('settings remove only obsolete integrated tiles while retaining all existin
   await tick();
   assert.deepEqual(saved,[old]);
   assert.equal(w.document.getElementById('tile-temp'),null);
+  assert.equal(w.document.getElementById('add-relay'),null);
+});
+
+test('local health dashboard displays bridge state, counts and stale status',async t=>{
+  const dom=new JSDOM(fs.readFileSync(path.join(dir,'index.html'),'utf8'),{runScripts:'outside-only'});
+  t.after(()=>dom.window.close());const w=dom.window,$=id=>w.document.getElementById(id);
+  let snapshot={ready:true,stopped:false,updatedAt:Date.now(),sources:[{id:'main',host:'Local',selected:2,available:2,state:'online',events:'live',successful:20,failed:1,confirmed:18,unconfirmed:1,superseded:1,recoveries:2,lastCommandMs:3,lastVerification:'observed requested switch state'}]};
+  w.homebridge={getPluginConfig:async()=>[{platform:'LocalAlexaRelay'}],request:async route=>route==='/health'?snapshot:{items:[],errors:[],bridgeCount:0},updatePluginConfig:async()=>{},disableSaveButton(){},enableSaveButton(){},toast:{error(){}}};
+  w.eval(fs.readFileSync(path.join(dir,'config.js'),'utf8'));await w.eval(fs.readFileSync(path.join(dir,'settings.js'),'utf8'));
+  $('refresh-health').click();await tick();assert.match($('health').textContent,/online.*20 accepted.*1 failed.*recoveries: 2/);
+  snapshot={...snapshot,stopped:true};$('refresh-health').click();await tick();assert.match($('health').textContent,/Unknown \(stale\)/);
 });

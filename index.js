@@ -1,5 +1,6 @@
 'use strict';
 const hap = require('./lib/hap');
+const {Health,initHealth}=require('./lib/health');
 const {subscribe} = require('./lib/events');
 const {normalizeId, resolveBridges} = require('./lib/bridges');
 const {validateHosts, privateHost, validPin} = require('./lib/lan');
@@ -18,9 +19,8 @@ module.exports = api => api.registerPlatform(PLUGIN, PLATFORM, LocalAlexaRelay);
 function validateConfig(config) {
   const c = config || {};
   const remoteHosts = validateHosts(c.remoteHosts);
-  const ids = new Set(), ports = new Set(), bridgeIds = new Set(), relays = new Set();
+  const ids = new Set(), ports = new Set(), bridgeIds = new Set();
   if (c.sources !== undefined && !Array.isArray(c.sources)) throw Error('sources must be an array');
-  if (c.relays !== undefined && !Array.isArray(c.relays)) throw Error('relays must be an array');
   const sources = (c.sources || []).map(s => {
     const id = clean(s?.id);
     if (!validId(id) || ids.has(id)) throw Error('Each source needs a distinct ID (letters, numbers, - or _)');
@@ -47,16 +47,11 @@ function validateConfig(config) {
     }
     return {id, bridgeId, host, port:bridgeId ? undefined : s.port, pin:host ? s.pin : bridgeId ? undefined : s.pin, devices, queue:Promise.resolve(), logged:null, lastError:'', last:new Map(), missing:new Set()};
   });
-  const relayList = (c.relays || []).map(r => {
-    const id = clean(r?.id), name = clean(r?.name);
-    if (!validId(id) || relays.has(id) || !name) throw Error('Each relay needs a distinct ID and name');
-    relays.add(id); return {id,name};
-  });
   const pollSeconds = Number(c.pollSeconds ?? 10);
   if (!Number.isFinite(pollSeconds) || pollSeconds < 5 || pollSeconds > 120) throw Error('pollSeconds must be between 5 and 120');
   const startupDelay = Number(c.startupDelay ?? 0);
   if (!Number.isInteger(startupDelay) || startupDelay < 0 || startupDelay > 60) throw Error('startupDelay must be 0–60 seconds');
-  return {sources, remoteHosts, relays:relayList, pollMs:pollSeconds * 1000, liveUpdates:c.liveUpdates !== false, startupDelay};
+  return {sources, remoteHosts, pollMs:pollSeconds * 1000, liveUpdates:c.liveUpdates !== false, startupDelay};
 }
 module.exports.validateConfig = validateConfig;
 
@@ -75,11 +70,14 @@ class LocalAlexaRelay {
     this.ready = false;
     try { this.config = validateConfig(config); }
     catch (e) { log.error('Configuration error: ' + e.message); return; }
+    for(const source of this.config.sources)initHealth(source);
+    this.health=new Health(this);
     if (Array.isArray(config?.tiles) && config.tiles.length) log.info('Temperature Tiles integration has been removed. Standalone Temperature Tile is unaffected.');
+    if (Array.isArray(config?.relays) && config.relays.length) log.warn('Built-in Apple Home automation relays have been removed. External Homebridge Dummy switches are unaffected.');
     api.on('didFinishLaunching', () => {
       this.start().catch(e => log.error('Startup failed: ' + e.message));
     });
-    api.on('shutdown', () => { this.stopped = true; clearTimeout(this.timer); for (const s of this.config.sources) this.stopEvents(s); });
+    api.on('shutdown', () => { this.stopped = true; clearTimeout(this.timer); for (const s of this.config.sources) {this.stopEvents(s);clearTimeout(s.recoveryTimer);clearTimeout(s.verifyTimer);} this.health.stop(); });
   }
   configureAccessory(accessory) { this.hapCache.set(accessory.UUID, accessory); }
   configureMatterAccessory(accessory) { this.matterCache.set(accessory.UUID, accessory); }
@@ -89,42 +87,109 @@ class LocalAlexaRelay {
       this.log.error('Matter is disabled. Enable Matter for this plugin bridge and restart. No devices were changed.');
       return;
     }
-    if (this.config.relays.length && this.api.isHapEnabled?.() === false) {
-      this.log.error('HomeKit/HAP is disabled for this bridge. Enable HAP to use Apple Home automation relays.');
-      return;
-    }
-    // Only remove endpoints explicitly absent from configuration. A failed
-    // source never causes deletion or re-pairing of an existing endpoint.
-    const wanted = new Set(this.config.relays.map(r => this.uuid('relay:' + r.id)));
+    // Existing selected source IDs are unchanged. Former built-in relays are
+    // obsolete; their cached endpoints belong to this platform only.
+    const wanted = new Set();
     for (const src of this.config.sources) {
       for (const id of src.devices.keys()) wanted.add(this.uuid('source:' + src.id + ':' + id));
     }
     const oldMatter = [...this.matterCache.values()].filter(a => !wanted.has(a.UUID));
     if (oldMatter.length) await this.matter.unregisterPlatformAccessories(PLUGIN, PLATFORM, oldMatter);
-    const wantedRelays = new Set(this.config.relays.map(r => this.uuid('hap-relay:' + r.id)));
-    const oldHap = [...this.hapCache.values()].filter(a => !wantedRelays.has(a.UUID));
-    if (oldHap.length) this.api.unregisterPlatformAccessories(PLUGIN, PLATFORM, oldHap);
-    for (const relay of this.config.relays) await this.makeRelay(relay);
+    const oldHap = [...this.hapCache.values()];
+    if (oldHap.length && this.api.isHapEnabled?.() !== false) this.api.unregisterPlatformAccessories(PLUGIN, PLATFORM, oldHap);
     this.ready = true;
+    this.startupUntil=Date.now()+this.config.startupDelay*1000;
+    this.health.start();
     if (this.config.startupDelay) {
       this.timer=setTimeout(()=>this.cycle(),this.config.startupDelay*1000);this.timer.unref?.();
     } else await this.cycle();
   }
   async cycle() {
     if (this.stopped) return;
-    try {
-      // Share a single mDNS scan per cycle, without affecting manual sources on failure.
-      let resolved;
-      if (this.config.sources.some(s => s.bridgeId || s.host)) {
-        try { resolved = await this.resolveSources(); }
-        catch { resolved = {bridges:[],remoteBridges:[]}; }
-      }
-      await Promise.all(this.config.sources.map(s => this.enqueue(s, () => this.scan(s, resolved))));
-    }
-    catch (e) { this.log.error('Refresh failed: ' + e.message); }
-    if (!this.stopped && this.config.sources.length) {
-      this.timer = setTimeout(() => this.cycle(), this.config.pollMs);
+    // Schedule independently of source completion. A slow/offline source must
+    // not stop other bridges from polling. Each source still has one serial queue.
+    clearTimeout(this.timer);
+    if(this.config.sources.length){
+      this.timer=setTimeout(()=>this.cycle(),this.config.pollMs);
       this.timer.unref?.();
+    }
+    if(this.resolvingCycle)return;
+    const pending=this.config.sources.filter(s=>!s.pollQueued&&!s.recoverQueued);
+    if(!pending.length)return;
+    this.resolvingCycle=true;
+    let resolved;
+    try {
+      if(pending.some(s=>s.bridgeId||s.host)){
+        try{resolved=await this.resolveSources();}
+        catch{resolved={bridges:[],remoteBridges:[]};}
+      }
+    }finally{this.resolvingCycle=false;}
+    if(this.stopped)return;
+    await Promise.all(pending.filter(s=>!s.pollQueued&&!s.recoverQueued).map(s=>{
+      s.pollQueued=true;
+      return this.enqueue(s,()=>this.scan(s,resolved)).catch(e=>{
+        if(!this.stopped)this.log.warn('Source '+s.id+' refresh failed: '+e.message);
+      }).finally(()=>{s.pollQueued=false;});
+    }));
+  }
+  scheduleRecovery(source) {
+    if(this.stopped||source.recoveryTimer||source.recoverQueued)return;
+    const delay=Math.min(30000,2000*2**Math.min(source.recoveryAttempts||0,4));
+    source.recoveryTimer=setTimeout(()=>{
+      source.recoveryTimer=undefined;
+      if(this.stopped)return;
+      if(source.pollQueued){this.scheduleRecovery(source);return;}
+      source.recoverQueued=true;
+      source.recoveryAttempts=(source.recoveryAttempts||0)+1;
+      this.enqueue(source,()=>this.scan(source)).catch(()=>{}).finally(()=>{
+        source.recoverQueued=false;
+        if(!this.stopped&&source.health.state!=='online')this.scheduleRecovery(source);
+      });
+    },delay);
+    source.recoveryTimer.unref?.();
+  }
+  watchdog(now=Date.now()) {
+    if(this.stopped||now<(this.startupUntil||0))return;
+    const limit=Math.max(45000,this.config.pollMs+30000);
+    for(const s of this.config.sources){
+      if(now-(s.health.lastScanAt||this.health.startedAt)>limit){
+        if(s.health.state!=='stale'&&s.health.state!=='offline'){
+          s.health.state='stale';
+          this.log.warn('Source '+s.id+' has not completed a refresh; checking connection.');
+        }
+        // Never start concurrent writes or duplicate queued scans to recover a
+        // stalled source. Other sources remain independently scheduled.
+        if(!s.pollQueued&&!s.recoverQueued)this.scheduleRecovery(s);
+      }
+    }
+  }
+  verifyOnNextRead(source,device,values) {
+    const on=values.find(v=>v.iid===device.chars.on);
+    if(!on||typeof on.value!=='boolean')return;
+    if(source.pendingChecks.has(device.id))source.health.superseded++;
+    source.pendingChecks.set(device.id,{identity:device.identity,expected:on.value,at:Date.now()});
+    source.health.lastVerification='awaiting readback';
+    if(source.verifyTimer||source.verifyQueued)return;
+    source.verifyTimer=setTimeout(()=>{
+      source.verifyTimer=undefined;
+      if(this.stopped||!source.pendingChecks.size)return;
+      if(source.pollQueued||source.recoverQueued)return; // existing scan will verify
+      source.verifyQueued=true;
+      this.enqueue(source,async()=>{
+        if(!source.pendingChecks.size)return;
+        const connection=source.route?.expires>performance.now()?source.route.connection:(!source.bridgeId&&!source.host?source:undefined);
+        await this.scan(source,undefined,connection);
+      }).catch(()=>{}).finally(()=>{source.verifyQueued=false;});
+    },250);
+    source.verifyTimer.unref?.();
+  }
+  recordVerification(source,list) {
+    for(const [id,pending] of source.pendingChecks){
+      const seen=list.get(id);
+      const matched=seen?.identity===pending.identity&&seen.clusters.onOff?.onOff===pending.expected;
+      if(matched){source.health.confirmed++;source.health.lastVerification='observed requested switch state';}
+      else{source.health.unconfirmed++;source.health.lastVerification='requested state not observed';}
+      source.pendingChecks.delete(id);
     }
   }
   enqueue(source, action) {
@@ -223,6 +288,7 @@ class LocalAlexaRelay {
     return {connection,inventory,fromCache:connection===cached};
   }
   async scan(source, resolved, eventConnection) {
+    const begun=performance.now();source.health.lastAttemptAt=Date.now();
     try {
       const connection = eventConnection || await this.connection(source, resolved);
       const inventory = await hap.inventory(connection);
@@ -250,6 +316,7 @@ class LocalAlexaRelay {
         }
       }
       source.last = fresh;
+      this.recordVerification(source,fresh);
       for (const [id, selection] of source.devices) {
         const uuid = this.uuid('source:' + source.id + ':' + id);
         const d = fresh.get(id);
@@ -268,12 +335,18 @@ class LocalAlexaRelay {
           await this.markAvailable(uuid,false);
         }
       }
+      if(source.health.state==='offline'||source.health.state==='stale')source.health.recoveries++;
+      source.health.state='online';source.health.lastScanAt=Date.now();source.health.scanMs=Math.round(performance.now()-begun);
+      source.recoveryAttempts=0;clearTimeout(source.recoveryTimer);source.recoveryTimer=undefined;
       if (!eventConnection) {
         this.rememberRoute(source,connection);
         this.configureEvents(source,connection,inventory);
       }
     } catch (e) {
       source.route=undefined;
+      source.health.state='offline';source.health.scanMs=Math.round(performance.now()-begun);
+      this.recordVerification(source,new Map());
+      this.scheduleRecovery(source);
       this.stopEvents(source);
       if (source.lastError !== e.message) this.log.warn('Source ' + source.id + ' unavailable: ' + e.message);
       source.lastError = e.message;
@@ -338,6 +411,8 @@ class LocalAlexaRelay {
   handlersFor(source, device, uuid) {
     if (!device.chars.on && !device.chars.fanActive) return {};
     const run = callback => this.enqueue(source, async () => {
+      const begun=performance.now();
+      try {
       // Re-read immediately before a write. Never send a stale IID to an
       // accessory whose identity has changed since the last poll.
       const {connection,inventory,fromCache}=await this.commandInventory(source);
@@ -365,6 +440,13 @@ class LocalAlexaRelay {
       // Matter handles command state; the next poll reconciles the real state.
       const entry = this.registered.get(uuid);
       entry.states.clear();
+      source.health.successful++;
+      this.verifyOnNextRead(source,fresh,values);
+      } catch(error) {
+        source.health.failed++;
+        this.scheduleRecovery(source);
+        throw error;
+      } finally {source.health.lastCommandAt=Date.now();source.health.lastCommandMs=Math.round((performance.now()-begun)*10)/10;}
     });
     if(device.chars.fanActive) {
       const setPercent=(d,pct)=>{
@@ -435,40 +517,7 @@ class LocalAlexaRelay {
     }
     return handlers;
   }
-  async makeRelay(relay) {
-    const hapId = this.uuid('hap-relay:' + relay.id), uuid = this.uuid('relay:' + relay.id);
-    let accessory = this.hapCache.get(hapId);
-    if (!accessory) {
-      accessory = new this.api.platformAccessory(relay.name,hapId);
-      accessory.context = {relayId:relay.id,on:false};
-      this.api.registerPlatformAccessories(PLUGIN,PLATFORM,[accessory]);
-    }
-    accessory.displayName = relay.name;
-    const service = accessory.getService(this.hap.Service.Switch) || accessory.addService(this.hap.Service.Switch,relay.name);
-    service.setCharacteristic(this.hap.Characteristic.Name,relay.name);
-    const c = service.getCharacteristic(this.hap.Characteristic.On);
-    let on = accessory.context.on === true;
-    const save = next => {
-      on = !!next;
-      accessory.context.on = on;
-      c.updateValue(on);
-      this.api.updatePlatformAccessories([accessory]);
-    };
-    c.updateValue(on);
-    c.onGet(() => on);
-    c.onSet(async value => {
-      save(value);
-      if (this.registered.has(uuid)) await this.sync(uuid,{onOff:{onOff:on}},true);
-    });
-    await this.register(uuid,relay.name,'OnOffOutlet',{onOff:{onOff:on}},{
-      onOff:{
-        on:async () => {save(true); this.registered.get(uuid)?.states.clear();},
-        off:async () => {save(false); this.registered.get(uuid)?.states.clear();},
-        toggle:async () => {save(!on); this.registered.get(uuid)?.states.clear();}
-      }
-    },'relay:'+relay.id);
-    this.log.info('Relay '+relay.name+': create Apple Home automations to link its on/off state to the native accessory.');
-  }
+
 }
 
 module.exports.LocalAlexaRelay = LocalAlexaRelay;

@@ -93,19 +93,6 @@
     $('count').textContent = '(' + n + ')';
     if (!n) list.append(el('p','No accessories selected.','text-muted small'));
   }
-  function renderRelays() {
-    $('relays').replaceChildren();
-    for (const r of config.relays || []) {
-      const row = el('div',undefined,'input-group mb-2');
-      const inp = el('input',undefined,'form-control'); inp.value = r.name; inp.setAttribute('aria-label','Relay name '+r.id);
-      inp.addEventListener('change',() => {
-        if (!inp.value.trim()) { inp.value = r.name; return; }
-        r.name = inp.value.trim(); change();
-      });
-      row.append(inp,button('Remove',() => { config.relays = config.relays.filter(x => x !== r); change(); renderRelays(); }));
-      $('relays').append(row);
-    }
-  }
   function validIP(ip) {
     const parts = ip.split('.');
     if (parts.length !== 4 || parts.some(p => !/^(0|[1-9]\d{0,2})$/.test(p) || Number(p)>255)) return false;
@@ -171,6 +158,28 @@
       card.append(port,pin,name,id,add);list.append(card);
     }
   }
+  async function refreshHealth(){
+    const list=$('health'),btn=$('refresh-health');btn.disabled=true;
+    try{
+      const data=await homebridge.request('/health',{});
+      list.replaceChildren();
+      if(!data||!Array.isArray(data.sources)){list.textContent='Health data not available yet. Restart the plugin bridge.';return;}
+      const stale=data.stopped||Date.now()-data.updatedAt>20000;
+      list.append(el('div',stale?'Relay stopped or health data stale':data.ready?'Relay running':'Relay starting',stale?'text-warning font-weight-bold':'text-success font-weight-bold'));
+      if(!data.sources.length)list.append(el('div','No configured sources.'));
+      for(const src of data.sources){
+        const card=el('div',undefined,'border rounded p-2 mt-2');
+        card.append(el('strong',src.id+' · '+src.host));
+        const status=stale?'Unknown (stale)':src.state;
+        card.append(el('div',status+' · '+src.available+'/'+src.selected+' available · '+src.events+' events'));
+        card.append(el('div','Last refresh: '+(src.lastScanAt?new Date(src.lastScanAt).toLocaleTimeString():'—')+' · '+(src.scanMs??'—')+' ms'));
+        card.append(el('div','Commands: '+src.successful+' accepted · '+src.failed+' failed · last '+(src.lastCommandMs??'—')+' ms'));
+        card.append(el('div','Switch readbacks: '+src.confirmed+' observed · '+src.unconfirmed+' not observed · '+(src.superseded||0)+' superseded · recoveries: '+src.recoveries));
+        card.append(el('div','Last verification: '+src.lastVerification,'text-muted'));
+        list.append(card);
+      }
+    }catch{list.textContent='Unable to read local health data.';}finally{btn.disabled=false;}
+  }
   async function refresh() {
     if (busy) return;
     busy = true; updateChoiceButtons(); $('refresh').disabled = true; $('status').textContent = 'Scanning local bridges…';
@@ -193,9 +202,11 @@
     blocks = await homebridge.getPluginConfig();
     if (!blocks.length) blocks.push({platform:'LocalAlexaRelay',name:'Local Alexa Relay'});
     config = blocks[0];
-    // Remove only the obsolete integrated tile settings. Other fields, including
-    // sources, selected sensors, aliases, relays and child bridge settings, stay intact.
-    if(Object.hasOwn(config,'tiles')) { delete config.tiles; change(); }
+    // Remove only obsolete built-in tile/relay configuration. All normal
+    // source selections, aliases, host approvals and child bridge settings stay intact.
+    if(Object.hasOwn(config,'tiles')||Object.hasOwn(config,'relays')) {
+      delete config.tiles; delete config.relays; change();
+    }
     $('platform-name').value = config.name || 'Local Alexa Relay';
     $('poll').value = config.pollSeconds ?? 10;
     $('live-updates').checked = config.liveUpdates !== false;
@@ -223,6 +234,7 @@
       $('host-pin').value=''; change(); invalidateHost(host); renderHosts(); refresh();
     });
     $('refresh').addEventListener('click',refresh);
+    $('refresh-health').addEventListener('click',refreshHealth);
     $('search').addEventListener('input',renderChoices);
     $('select-visible').addEventListener('click',()=>{
       for (const item of shown) checked.add(keyOf(item));
@@ -239,14 +251,7 @@
       if (added) change();
       renderChoices(); renderSelected();
     });
-    $('add-relay').addEventListener('click',() => {
-      const name = $('relay-name').value.trim();
-      if (!name) return;
-      config.relays ||= [];
-      let id; do { id = 'relay-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2,8); } while (config.relays.some(r => r.id === id));
-      config.relays.push({id,name}); $('relay-name').value = ''; change(); renderRelays();
-    });
-    renderHosts(); renderChoices(); renderSelected(); renderRelays(); await refresh();
+    renderHosts(); renderChoices(); renderSelected(); await refresh();
   } catch (e) {
     $('status').textContent = 'Unable to load settings: ' + (e?.message || 'unknown error');
   }

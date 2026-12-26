@@ -4,6 +4,12 @@
     <input id="platform-name" class="form-control" />
   </div>
   <hr />
+  <div class="d-flex align-items-center justify-content-between mb-2">
+    <h5 class="mb-0">Connection health</h5>
+    <button id="refresh-health" type="button" class="btn btn-outline-primary btn-sm">Refresh health</button>
+  </div>
+  <div id="health" class="small mb-3" role="status">Refresh to view local bridge status and command statistics.</div>
+  <hr />
   <h5>Other Homebridge hosts</h5>
   <p class="small text-muted">Approve only your own Homebridge Pis. Discovery lists LAN HAP advertisements without contacting them. Approved hosts use insecure HAP with a PIN; keep this on your trusted LAN.</p>
   <div class="form-group mb-2">
@@ -51,13 +57,6 @@
   <p class="small text-muted">Only these devices will be exposed. Unavailable selections are kept until you remove them.</p>
   <div id="selected"></div>
   <hr />
-  <h5>Apple Home automation relays</h5>
-  <p class="small text-muted">Optional virtual switches for Apple Home automations; no automatic import of devices exclusive to Apple Home.</p>
-  <div id="relays"></div>
-  <div class="input-group mb-3">
-    <input id="relay-name" class="form-control" placeholder="New relay name" aria-label="New relay name" />
-    <button id="add-relay" type="button" class="btn btn-outline-primary">Add relay</button>
-  </div>
   <div class="form-group mb-3">
     <label for="poll">Fallback state refresh interval (seconds)</label>
     <input id="poll" class="form-control" type="number" min="5" max="120" step="1" />
