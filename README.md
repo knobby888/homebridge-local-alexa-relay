@@ -1,6 +1,6 @@
 # Local Alexa Relay for Homebridge
 
-Experimental **v0.2.1**, for Homebridge **2.6.x (or compatible 2.x newer versions)**. No extra cloud service, Alexa skill, account, API key, subscription, or external discovery service. Alexa itself still uses Amazon's services for voice processing and may require internet for setup. Device commands from the Matter bridge are routed locally.
+Experimental **v0.2.2**, for Homebridge **2.6.x (or compatible 2.x newer versions)**. No extra cloud service, Alexa skill, account, API key, subscription, or external discovery service. Alexa itself still uses Amazon's services for voice processing and may require internet for setup. Device commands from the Matter bridge are routed locally.
 
 ## Which devices?
 
@@ -21,7 +21,7 @@ Alexa's support for individual Matter device types and commissioning may vary by
 Copy the supplied npm tarball to the Homebridge host, then from the shell in the directory containing it:
 
 ```sh
-npm install --prefix /var/lib/homebridge ./homebridge-local-alexa-relay-0.2.1.tgz
+npm install --prefix /var/lib/homebridge ./homebridge-local-alexa-relay-0.2.2.tgz
 ```
 
 The command above is for the Homebridge Raspberry Pi APT image and should be run as the Homebridge service user in its terminal. Use the administrative install method appropriate for your Homebridge environment (in Docker, install inside the container or use the UI terminal). Restart Homebridge. Locate Local Alexa Relay in Plugins; use its settings form or add its platform configuration to the existing `platforms` array. Do not overwrite your entire config.json.
@@ -33,8 +33,8 @@ The command above is for the Homebridge Raspberry Pi APT image and should be run
 **Automatic setup (recommended):**
 
 1. Open Local Alexa Relay settings in Homebridge UI. Discovery starts automatically and lists compatible, reachable HAP services on the main bridge and child bridges.
-2. Search by name, bridge, device type or ID; pick an accessory from the dropdown. Dummy switches appear as switches and are exposed to Matter as on/off outlets.
-3. Optionally enter a different Alexa name, then click **Add accessory**. Repeat as needed. Already-selected services are excluded from the dropdown. The selected list lets you edit names or remove devices.
+2. Search by name, bridge, device type or ID; tick one or several accessories in the list. Dummy switches appear as switches and are exposed to Matter as on/off outlets.
+3. Click **Add selected accessories** once to add all checked devices using their original accessory names. Use **Select all shown** to tick the current search results or **Clear selection** to untick all. Ticks stay selected while searching; a refresh drops ticks for unavailable or renamed devices. You can optionally rename a device after adding it. Already-selected services are excluded from the dropdown. The selected list lets you edit names or remove devices.
 4. Use **Refresh** to scan again. Offline or missing selections are retained. Nothing is exposed just by scanning. Use the normal Homebridge **Save** button and restart the plugin bridge.
 
 Automatic sources store the configured Homebridge bridge identifier rather than its PIN or port. The plugin reads bridge configuration locally and resolves dynamic HAP ports using local mDNS advertisements matching configured bridge IDs and local interface addresses. Fixed ports are used directly. A child bridge used by this plugin is excluded; when running on the main bridge its own relay names are also excluded conservatively. If mDNS cannot find a dynamic child bridge, assign a fixed HAP port in Homebridge and retry. Discovery cannot import arbitrary native Apple Home accessories, Matter-only bridges, or HAP devices on unapproved hosts. Compatible services must be reachable and report valid values at scan time.
@@ -43,7 +43,7 @@ Automatic sources store the configured Homebridge bridge identifier rather than 
 
 1. On the dedicated Alexa relay Pi, open the plugin settings and click **Refresh**. The Discovered hosts dropdown lists private IPv4 addresses advertising HAP services via mDNS. Advertisements may include non-Homebridge HAP devices; approve only your own Homebridge Pis.
 2. Select your main Pi or enter its private IPv4 address manually. Enter its Homebridge PIN (not the Matter code or UI password), optionally label it, and click **Approve / update host**. Repeat for other Pis. A host is not contacted until explicitly approved in the settings.
-3. The next scan reads compatible services from approved advertised bridges, including children. Search by Pi name, IP, child bridge or accessory name. Select devices, assign custom names and save.
+3. The next scan reads compatible services from approved advertised bridges, including children. Search by Pi name, IP, child bridge or accessory name. Tick any number of devices, add them with their original names, optionally edit names afterward, and save.
 4. If multicast discovery fails (e.g. across VLANs), add a **manual HAP port** under the approved host, using the port in the remote Homebridge configuration or child bridge settings, not the web UI port. Set fixed ports on the remote Pi if necessary. A per-bridge PIN override is optional; the host PIN is the default. For an existing automatic source, enter the corresponding bridge username/ID to preserve its selection if mDNS is unavailable. Refresh after adding or editing manual ports.
 5. Restart the Alexa relay child bridge. Both Pis need IP connectivity to the HAP ports and the source bridges must allow insecure HAP accessory control. mDNS (UDP 5353) must reach the relay Pi for automatic discovery; explicit ports work without multicast. Keep IPs stable using DHCP reservations.
 
@@ -121,6 +121,12 @@ From Homebridge UI, open the plugin child bridge's Matter pairing section. In Al
 Back up Homebridge first. Test 0.2.1 on a development branch or a backed-up installation before publishing to stable. Existing manual selections keep the same UUID derivation and are not migrated automatically. New automatic sources use a stable bridge ID; their port is resolved at runtime. To revert to 0.1.0, restore the pre-upgrade Homebridge configuration and reinstall 0.1.0. Automatic sources introduced by 0.2.0 are not understood by 0.1.0; do not simply downgrade with them still configured. Renaming a previously exposed device is applied on restart, but Alexa may retain its own cached or user-defined name. Duplicate prevention covers selections in this plugin, not endpoints already commissioned through another Matter bridge.
 
 ## Changelog
+
+### 0.2.2
+
+- Multi-select accessory checklist with select-all-shown, clear selection and a selected count.
+- Batch add using original accessory names; existing custom names and IDs are preserved.
+- Search across hosts without losing checked items; unavailable or renamed pending choices are cleared on refresh.
 
 ### 0.2.1
 

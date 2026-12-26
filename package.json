@@ -1,6 +1,6 @@
 {
   "name": "homebridge-local-alexa-relay",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Opt-in local Matter bridge from Homebridge accessories and Apple Home automation relays to Alexa",
   "main": "index.js",
   "license": "MIT",

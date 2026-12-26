@@ -23,18 +23,18 @@ test('settings UI searches, adds, renames, refreshes and removes without losing 
   };
   w.eval(fs.readFileSync(path.join(dir,'config.js'),'utf8'));
   await w.eval(fs.readFileSync(path.join(dir,'settings.js'),'utf8'));
-  assert.equal($('device').options.length,2);
-  assert.match($('device').options[1].textContent,/Dummy switch.*Child.*Switch/);
+  assert.equal($('device').querySelectorAll('input[type=checkbox]').length,1);
+  assert.match($('device').textContent,/Dummy switch.*Child.*Switch/);
   $('search').value='missing';$('search').dispatchEvent(new w.Event('input'));
-  assert.equal($('device').options.length,1);
+  assert.equal($('device').querySelectorAll('input[type=checkbox]').length,0);
   $('search').value='dummy';$('search').dispatchEvent(new w.Event('input'));
-  $('device').value='0';$('device').dispatchEvent(new w.Event('change'));
-  $('alias').value='Alexa dummy';$('add').click();await tick();
+  $('device').querySelector('input').click();$('add').click();await tick();
   assert.equal(saved[0].sources[0].id,'legacy');
-  assert.equal(saved[0].sources[1].devices[0].name,'Alexa dummy');
+  assert.equal(saved[0].sources[1].devices[0].name,'');
+  assert.equal(saved[0].sources[1].devices[0].expectedName,'Dummy switch');
   assert.equal(saved[0].relays[0].id,'native');
   assert.equal(saved[0]._bridge.username,old[0]._bridge.username);
-  assert.equal($('device').options.length,1);
+  assert.equal($('device').querySelectorAll('input[type=checkbox]').length,0);
   const alias=$('selected').querySelectorAll('input')[1];
   alias.value='New name';alias.dispatchEvent(new w.Event('change'));await tick();
   assert.equal(saved[0].sources[1].devices[0].name,'New name');
@@ -71,8 +71,8 @@ test('UI approves a discovered Pi, searches remote devices and configures a manu
   assert.equal(requests.at(-1).remoteHosts[0].pin,pin);
   assert.equal($('host-pin').value,'');
   $('search').value='main pi dummy';$('search').dispatchEvent(new w.Event('input'));
-  assert.match($('device').options[1].textContent,/Main Pi/);
-  $('device').value='0';$('device').dispatchEvent(new w.Event('change'));$('add').click();await tick();
+  assert.match($('device').textContent,/Main Pi/);
+  $('device').querySelector('input').click();$('add').click();await tick();
   assert.equal(saved[0].sources[0].host,host);
   assert.equal(saved[0].sources[0].bridgeId,candidate.bridgeId);
   const section=$('approved-hosts');
@@ -82,4 +82,49 @@ test('UI approves a discovered Pi, searches remote devices and configures a manu
   assert.equal(saved[0].remoteHosts[0].bridges[0].pin,'111-22-333');
   assert.equal(saved[0].remoteHosts[0].bridges[0].bridgeId,candidate.bridgeId);
   assert.equal(saved[0].sources.length,1);
+});
+
+test('bulk checklist preserves ticks across searches, drops stale ticks and adds original names in one config update',async t=>{
+  const dom=new JSDOM(fs.readFileSync(path.join(dir,'index.html'),'utf8'),{runScripts:'outside-only'});
+  t.after(()=>dom.window.close());
+  const w=dom.window,$=id=>w.document.getElementById(id);
+  const local={bridgeId:'AABBCC000001',bridgeName:'Main',port:12345,deviceId:'2.8',name:'Lamp',kind:'DimmableLight'};
+  const remote={host:'192.168.10.20',hostName:'Main Pi',bridgeId:'AABBCC100001',bridgeName:'Dummy child',port:12345,deviceId:'2.8',name:'Dummy switch',type:'Switch',kind:'OnOffOutlet'};
+  const other={...remote,deviceId:'2.9',name:'Dummy upstairs'};
+  const offline={...remote,bridgeName:'Other child',deviceId:'2.10',name:'Offline switch'};
+  const already={...local,deviceId:'2.11',name:'Existing'};
+  let response=[local,remote,other,offline,already],saved,updates=0;
+  const initial={platform:'LocalAlexaRelay',remoteHosts:[{host:remote.host,pin:'234-56-789'}],sources:[{id:'legacy',port:local.port,pin:'234-56-789',devices:[{deviceId:already.deviceId,expectedName:already.name,name:'My existing alias'}]}]};
+  w.homebridge={
+    getPluginConfig:async()=>[JSON.parse(JSON.stringify(initial))],
+    request:async()=>({items:response,errors:[],bridgeCount:2,candidates:[]}),
+    updatePluginConfig:async blocks=>{updates++;saved=JSON.parse(JSON.stringify(blocks));},
+    disableSaveButton(){},enableSaveButton(){},toast:{error(msg){throw Error(msg);}}
+  };
+  w.eval(fs.readFileSync(path.join(dir,'config.js'),'utf8'));
+  await w.eval(fs.readFileSync(path.join(dir,'settings.js'),'utf8'));
+  const search=value=>{$('search').value=value;$('search').dispatchEvent(new w.Event('input'));};
+  const choices=()=>[...$('device').querySelectorAll('input[type=checkbox]')];
+  assert.equal(choices().length,4);
+  search('lamp');choices()[0].click();
+  search('dummy');$('select-visible').click();
+  assert.equal($('pending-count').textContent,'3 checked');
+  assert.equal(choices().filter(x=>x.checked).length,2);
+  search('offline');choices()[0].click();
+  assert.equal($('pending-count').textContent,'4 checked');
+  response=[local,remote,other,already];$('refresh').click();await tick();
+  assert.equal($('pending-count').textContent,'3 checked');
+  search('dummy');assert.equal(choices().filter(x=>x.checked).length,2);
+  $('clear-choices').click();assert.equal($('pending-count').textContent,'0 checked');
+  assert.equal($('add').disabled,true);
+  search('');$('select-visible').click();assert.equal($('pending-count').textContent,'3 checked');
+  $('add').click();await tick();
+  assert.equal(updates,1);
+  assert.equal(saved[0].sources.length,2);
+  assert.equal(saved[0].sources[0].id,'legacy');
+  assert.equal(saved[0].sources[0].devices[0].name,'My existing alias');
+  assert.deepEqual(saved[0].sources.flatMap(s=>s.devices.slice(s.id==='legacy'?1:0).map(d=>[d.expectedName,d.name])),[['Lamp',''],['Dummy switch',''],['Dummy upstairs','']]);
+  assert.equal(choices().length,0);
+  assert.equal($('pending-count').textContent,'0 checked');
+  $('add').click();await tick();assert.equal(updates,1);
 });

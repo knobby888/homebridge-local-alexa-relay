@@ -35,15 +35,18 @@
     <label for="search">Search by device, host, bridge or type</label>
     <input id="search" class="form-control" type="search" placeholder="e.g. dummy, kitchen, light" />
   </div>
-  <div class="form-group mb-2">
-    <label for="device">Accessory</label>
-    <select id="device" class="form-control"></select>
-  </div>
-  <div class="form-group mb-2">
-    <label for="alias">Alexa name (optional)</label>
-    <input id="alias" class="form-control" placeholder="Use original name" />
-  </div>
-  <button id="add" type="button" class="btn btn-primary mb-4" disabled>Add accessory</button>
+  <fieldset class="mb-3">
+    <legend class="h6">Choose accessories</legend>
+    <div class="d-flex flex-wrap justify-content-between align-items-center mb-2">
+      <div>
+        <button id="select-visible" type="button" class="btn btn-outline-secondary btn-sm">Select all shown</button>
+        <button id="clear-choices" type="button" class="btn btn-outline-secondary btn-sm">Clear selection</button>
+      </div>
+      <span id="pending-count" class="small text-muted" role="status" aria-live="polite">0 checked</span>
+    </div>
+    <div id="device" class="border rounded p-2" style="max-height: 340px; overflow-y: auto;" aria-label="Available accessories"></div>
+  </fieldset>
+  <button id="add" type="button" class="btn btn-primary mb-4" disabled>Add selected accessories</button>
   <h5>Selected accessories <span id="count" class="text-muted"></span></h5>
   <p class="small text-muted">Only these devices will be exposed. Unavailable selections are kept until you remove them.</p>
   <div id="selected"></div>

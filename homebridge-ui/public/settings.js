@@ -26,19 +26,47 @@
       }
     });
   }
-  function choice() {
-    return shown[Number($('device').value)] || null;
+  const checked = new Set();
+  // Stable across search and refresh, including equal HAP IDs on different Pis.
+  // Include the original name so a renamed service requires a fresh selection.
+  const keyOf = item => JSON.stringify([item.host || '',item.bridgeId && !item.manual ? item.bridgeId : item.port,item.deviceId,item.name]);
+  function availableChoices() {
+    const unique = new Map();
+    for (const item of items) {
+      if (!relayConfig.isSelected(config,item)) unique.set(keyOf(item),item);
+    }
+    return [...unique.values()];
+  }
+  function updateChoiceButtons() {
+    const n = checked.size;
+    $('pending-count').textContent = n + ' checked';
+    $('add').textContent = n ? 'Add ' + n + (n===1?' accessory':' accessories') : 'Add selected accessories';
+    $('add').disabled = busy || !n;
+    $('clear-choices').disabled = !n;
+    $('select-visible').disabled = busy || !shown.some(item=>!checked.has(keyOf(item)));
   }
   function renderChoices() {
-    shown = items.filter(item => !relayConfig.isSelected(config,item) && relayConfig.matches(item,$('search').value));
-    $('device').replaceChildren();
-    $('device').append(el('option', shown.length ? 'Select an accessory…' : 'No matching unselected accessories'));
-    $('device').options[0].value = '';
-    for (const [i,item] of shown.entries()) {
-      const o = el('option', item.name + ' — ' + (item.host ? (item.hostName || item.host) + ' / ' : '') + item.bridgeName + ' · ' + (item.type || item.kind) + ' (' + item.deviceId + ')');
-      o.value = String(i); $('device').append(o);
+    const available = availableChoices();
+    const availableKeys = new Set(available.map(keyOf));
+    for (const key of checked) if (!availableKeys.has(key)) checked.delete(key);
+    shown = available.filter(item=>relayConfig.matches(item,$('search').value));
+    const list = $('device'); list.replaceChildren();
+    if (!shown.length) list.append(el('div','No matching unselected accessories','text-muted small p-2'));
+    for (const item of shown) {
+      const key = keyOf(item);
+      const label = el('label',undefined,'d-flex align-items-center border-bottom py-2 px-1 mb-0');
+      label.style.cursor = 'pointer';
+      const box = el('input',undefined,'form-check-input mr-2');
+      box.type = 'checkbox'; box.checked = checked.has(key); box.style.flexShrink='0'; box.style.marginRight='0.75rem';
+      const details=el('span',undefined,'flex-grow-1');
+      details.append(el('strong',item.name),el('span',(item.host ? (item.hostName || item.host) + ' / ' : '') + item.bridgeName + ' · ' + (item.type || item.kind) + ' (' + item.deviceId + ')','d-block small text-muted'));
+      box.addEventListener('change',()=>{
+        if (box.checked) checked.add(key); else checked.delete(key);
+        updateChoiceButtons();
+      });
+      label.append(box,details);list.append(label);
     }
-    $('add').disabled = true;
+    updateChoiceButtons();
   }
   function renderSelected() {
     const list = $('selected'); list.replaceChildren(); let n = 0;
@@ -57,7 +85,7 @@
         card.append(row,el('div', (match?.hostName ? match.hostName + ' / ' : source.host ? source.host + ' / ' : '') + (match?.bridgeName || source.id) + ' · ' + d.deviceId +
           (scanned && !match ? ' · Not found in latest scan' : ''),'small text-muted mb-2'));
         const inp = el('input',undefined,'form-control form-control-sm');
-        inp.value = d.name || ''; inp.placeholder = 'Alexa name (optional)'; inp.setAttribute('aria-label','Alexa name for '+d.expectedName);
+        inp.value = d.name || ''; inp.placeholder = d.expectedName; inp.setAttribute('aria-label','Alexa name for '+d.expectedName);
         inp.addEventListener('change',() => { d.name = inp.value.trim(); change(); });
         card.append(inp); list.append(card);
       }
@@ -145,7 +173,7 @@
   }
   async function refresh() {
     if (busy) return;
-    busy = true; $('refresh').disabled = true; $('status').textContent = 'Scanning local bridges…';
+    busy = true; updateChoiceButtons(); $('refresh').disabled = true; $('status').textContent = 'Scanning local bridges…';
     $('warnings').replaceChildren();
     try {
       const approved = JSON.parse(JSON.stringify(config.remoteHosts || []));
@@ -159,7 +187,7 @@
     } catch (e) {
       $('status').textContent = 'Discovery failed. Existing selections have not changed.';
       $('warnings').append(el('p',e?.message || 'Check Homebridge logs and try Refresh again.'));
-    } finally { busy = false; $('refresh').disabled = false; }
+    } finally { busy = false; $('refresh').disabled = false; updateChoiceButtons(); }
   }
   try {
     blocks = await homebridge.getPluginConfig();
@@ -189,12 +217,20 @@
     });
     $('refresh').addEventListener('click',refresh);
     $('search').addEventListener('input',renderChoices);
-    $('device').addEventListener('change',() => { $('add').disabled = $('device').value === ''; });
-    $('add').addEventListener('click',() => {
-      if ($('device').value === '' || !choice()) return;
-      if (relayConfig.addDevice(config,choice(),$('alias').value)) {
-        $('alias').value = ''; change(); renderChoices(); renderSelected();
+    $('select-visible').addEventListener('click',()=>{
+      for (const item of shown) checked.add(keyOf(item));
+      renderChoices();
+    });
+    $('clear-choices').addEventListener('click',()=>{ checked.clear(); renderChoices(); });
+    $('add').addEventListener('click',()=>{
+      if (busy) return;
+      let added = 0;
+      for (const item of availableChoices()) {
+        if (checked.has(keyOf(item)) && relayConfig.addDevice(config,item)) added++;
       }
+      checked.clear();
+      if (added) change();
+      renderChoices(); renderSelected();
     });
     $('add-relay').addEventListener('click',() => {
       const name = $('relay-name').value.trim();
