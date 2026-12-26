@@ -203,3 +203,66 @@ test('diagnostic command tracing is disabled by default and can be saved without
   $('command-trace').click();await tick();
   assert.equal(saved[0].commandTrace,false);
 });
+
+test('tidy settings tabs, selected search, health on demand and collapsed host overrides preserve configuration',async t=>{
+  const dom=new JSDOM(fs.readFileSync(path.join(dir,'index.html'),'utf8'),{runScripts:'outside-only'});
+  t.after(()=>dom.window.close());
+  const w=dom.window,$=id=>w.document.getElementById(id);
+  const initial={platform:'LocalAlexaRelay',name:'Custom relay',pollSeconds:15,sensorPollSeconds:8,commandTrace:true,liveUpdates:false,startupDelay:3,_bridge:{username:'AA:BB:CC:00:00:03'},remoteHosts:[{host:'192.168.10.20',pin:'234-56-789',bridges:[{port:12345,pin:'111-22-333'}]}],sources:[{id:'dummy',host:'192.168.10.20',port:12345,pin:'234-56-789',devices:[{deviceId:'6.9',expectedName:'Bed boost',name:'Daniel Bed'},{deviceId:'7.9',expectedName:'Other switch',name:''}]}]};
+  let updates=0,healthRequests=0,discoveries=0;
+  const snapshot={updatedAt:Date.now(),ready:true,sources:[]};
+  w.homebridge={getPluginConfig:async()=>[JSON.parse(JSON.stringify(initial))],request:async route=>{
+    if(route==='/health'){healthRequests++;return snapshot;}
+    if(route==='/discover')discoveries++;
+    return {items:[],errors:[],bridgeCount:0};
+  },updatePluginConfig:async()=>{updates++;},disableSaveButton(){},enableSaveButton(){},toast:{error(){}}};
+  w.eval(fs.readFileSync(path.join(dir,'config.js'),'utf8'));
+  await w.eval(fs.readFileSync(path.join(dir,'settings.js'),'utf8'));await tick();
+  const active=()=>[...w.document.querySelectorAll('[role=tabpanel]')].filter(p=>!p.hidden).map(p=>p.id);
+  assert.deepEqual(active(),['panel-selected']);
+  assert.equal($('nav-count').textContent,'(2)');
+  assert.equal(healthRequests,0);
+  assert.equal(discoveries,1);
+  $('selected-search').value='Daniel';
+  $('selected-search').dispatchEvent(new w.Event('input'));
+  assert.equal($('selected').querySelectorAll('input').length,1);
+  assert.match($('selected').textContent,/Bed boost.*Alexa name/);
+  assert.equal($('count').textContent,'(2)');
+  $('selected-search').value='absent';$('selected-search').dispatchEvent(new w.Event('input'));
+  assert.match($('selected').textContent,/No selected accessories match/);
+  $('tab-network').click();
+  assert.deepEqual(active(),['panel-network']);
+  assert.equal($('approved-hosts').querySelector('details').open,false);
+  assert.match($('approved-hosts').textContent,/Manual ports \/ bridge PINs \(1\)/);
+  $('refresh-hosts').click();await tick();assert.equal(discoveries,2);
+  $('tab-health').click();await tick();
+  assert.deepEqual(active(),['panel-health']);assert.equal(healthRequests,1);
+  assert.match($('health').textContent,/Relay running/);
+  $('tab-health').dispatchEvent(new w.KeyboardEvent('keydown',{key:'ArrowRight',bubbles:true}));
+  assert.deepEqual(active(),['panel-advanced']);
+  assert.equal($('platform-name').value,'Custom relay');
+  assert.equal($('poll').value,'15');
+  assert.equal($('sensor-poll').value,'8');
+  assert.equal($('command-trace').checked,true);
+  assert.equal($('live-updates').checked,false);
+  assert.equal($('startup-delay').value,'3');
+  $('tab-add').click();$('open-selected').click();
+  assert.deepEqual(active(),['panel-selected']);
+  assert.equal(updates,0,'navigation and search must never save settings');
+});
+
+test('fresh settings open on Add devices and link to remote host approval',async t=>{
+  const dom=new JSDOM(fs.readFileSync(path.join(dir,'index.html'),'utf8'),{runScripts:'outside-only'});
+  t.after(()=>dom.window.close());
+  const w=dom.window,$=id=>w.document.getElementById(id);
+  let updates=0;
+  w.homebridge={getPluginConfig:async()=>[],request:async()=>({items:[],errors:[],bridgeCount:0}),updatePluginConfig:async()=>{updates++;},disableSaveButton(){},enableSaveButton(){},toast:{error(){}}};
+  w.eval(fs.readFileSync(path.join(dir,'config.js'),'utf8'));
+  await w.eval(fs.readFileSync(path.join(dir,'settings.js'),'utf8'));await tick();
+  assert.equal($('panel-add').hidden,false);
+  assert.equal($('panel-selected').hidden,true);
+  $('open-network').click();
+  assert.equal($('panel-network').hidden,false);
+  assert.match($('approved-hosts').textContent,/No remote hosts approved/);
+  assert.equal(updates,0);
+});

@@ -1,6 +1,6 @@
 # Local Alexa Relay for Homebridge
 
-Experimental **v0.4.3**, for Homebridge **2.6.x (or compatible 2.x newer versions)**. No extra cloud service, Alexa skill, account, API key, subscription, or external discovery service. Alexa itself still uses Amazon's services for voice processing and may require internet for setup. Device commands from the Matter bridge are routed locally.
+Experimental **v0.4.4**, for Homebridge **2.6.x (or compatible 2.x newer versions)**. No extra cloud service, Alexa skill, account, API key, subscription, or external discovery service. Alexa itself still uses Amazon's services for voice processing and may require internet for setup. Device commands from the Matter bridge are routed locally.
 
 ## Known issue: Alexa+ temperature sensor readings
 
@@ -34,7 +34,7 @@ Alexa's support for individual Matter device types and commissioning may vary by
 Copy the supplied npm tarball to the Homebridge host, then from the shell in the directory containing it:
 
 ```sh
-npm install --prefix /var/lib/homebridge ./homebridge-local-alexa-relay-0.4.3.tgz
+npm install --prefix /var/lib/homebridge ./homebridge-local-alexa-relay-0.4.4.tgz
 ```
 
 The command above is for the Homebridge Raspberry Pi APT image and should be run as the Homebridge service user in its terminal. Use the administrative install method appropriate for your Homebridge environment (in Docker, install inside the container or use the UI terminal). Restart Homebridge. Locate Local Alexa Relay in Plugins; use its settings form or add its platform configuration to the existing `platforms` array. Do not overwrite your entire config.json.
@@ -45,7 +45,7 @@ The command above is for the Homebridge Raspberry Pi APT image and should be run
 
 **Automatic setup (recommended):**
 
-1. Open Local Alexa Relay settings in Homebridge UI. Discovery starts automatically and lists compatible, reachable HAP services on the main bridge and child bridges.
+1. Open Local Alexa Relay settings in Homebridge UI. Discovery starts automatically. Open **Add devices** to list compatible, reachable HAP services on the main bridge and child bridges. Existing installations open on **Selected** by default.
 2. Search by name, bridge, device type or ID; tick one or several accessories in the list. Dummy switches appear as switches and are exposed to Matter as on/off outlets.
 3. Click **Add selected accessories** once to add all checked devices using their original accessory names. Use **Select all shown** to tick the current search results or **Clear selection** to untick all. Ticks stay selected while searching; a refresh drops ticks for unavailable or renamed devices. You can optionally rename a device after adding it. Already-selected services are excluded from the dropdown. The selected list lets you edit names or remove devices.
 4. Use **Refresh** to scan again. Offline or missing selections are retained. Nothing is exposed just by scanning. Use the normal Homebridge **Save** button and restart the plugin bridge.
@@ -54,10 +54,10 @@ Automatic sources store the configured Homebridge bridge identifier rather than 
 
 **Multi-Pi setup (v0.2.1):**
 
-1. On the dedicated Alexa relay Pi, open the plugin settings and click **Refresh**. The Discovered hosts dropdown lists private IPv4 addresses advertising HAP services via mDNS. Advertisements may include non-Homebridge HAP devices; approve only your own Homebridge Pis.
+1. On the dedicated Alexa relay Pi, open **Other Homebridge Pis** in the plugin settings and click **Refresh hosts**. The Discovered hosts dropdown lists private IPv4 addresses advertising HAP services via mDNS. Advertisements may include non-Homebridge HAP devices; approve only your own Homebridge Pis.
 2. Select your main Pi or enter its private IPv4 address manually. Enter its Homebridge PIN (not the Matter code or UI password), optionally label it, and click **Approve / update host**. Repeat for other Pis. A host is not contacted until explicitly approved in the settings.
 3. The next scan reads compatible services from approved advertised bridges, including children. Search by Pi name, IP, child bridge or accessory name. Tick any number of devices, add them with their original names, optionally edit names afterward, and save.
-4. If multicast discovery fails (e.g. across VLANs), add a **manual HAP port** under the approved host, using the port in the remote Homebridge configuration or child bridge settings, not the web UI port. Set fixed ports on the remote Pi if necessary. A per-bridge PIN override is optional; the host PIN is the default. For an existing automatic source, enter the corresponding bridge username/ID to preserve its selection if mDNS is unavailable. Refresh after adding or editing manual ports.
+4. If multicast discovery fails (e.g. across VLANs), expand **Manual ports / bridge PINs** under the approved host and add a manual HAP port, using the port in the remote Homebridge configuration or child bridge settings, not the web UI port. Set fixed ports on the remote Pi if necessary. A per-bridge PIN override is optional; the host PIN is the default. For an existing automatic source, enter the corresponding bridge username/ID to preserve its selection if mDNS is unavailable. Refresh after adding or editing manual ports.
 5. Restart the Alexa relay child bridge. Both Pis need IP connectivity to the HAP ports and the source bridges must allow insecure HAP accessory control. mDNS (UDP 5353) must reach the relay Pi for automatic discovery; explicit ports work without multicast. Keep IPs stable using DHCP reservations.
 
 Remote requests are made only to explicitly approved numeric RFC1918 IPv4 addresses (10/8, 172.16/12, 192.168/16); no DNS, internet URLs, subnet scanning or IPv6 remote endpoints. Discovery uses a short mDNS browse, so a busy network may need another Refresh. PINs are stored in the relay Pi's Homebridge config; no credentials appear in discovery responses. Port-only manual selections use fixed host/port identity; automatic selections use host and HAP bridge identity. Duplicate IDs advertised across approved hosts are treated as ambiguous. Do not select relay switches created by this plugin on another Pi. The plugin cannot identify a device already exposed through an unrelated Matter bridge.
@@ -95,9 +95,13 @@ For manual setup only:
 
 The plugin subscribes to readable event-capable characteristics on selected services (enabled by default in v0.2.4). HAP notifications trigger a short coalesced, validated inventory refresh on the already-approved connection. If events are unsupported, rejected, or disconnected, periodic polling (default every 10 seconds) continues and the subscription is retried after a short cooldown. Actual latency varies and brief transitions may be coalesced or missed; keep native notifications for alarms. The plugin synchronizes real state to Matter and revalidates device identity before every write. It does not perform cloud discovery or change any source pairing. Source timeouts retain existing Matter endpoint IDs; source recovery needs no re-pair. HAP write errors are returned to the Matter controller rather than treated as success. Very large bridges may benefit from a longer polling interval (up to 120 seconds).
 
+### Simpler settings (v0.4.4)
+
+The settings now separate adding devices, selected accessories, other Homebridge Pis, connection health and advanced options. New installations open on **Add devices**; existing installations open on **Selected** with a separate search and clearly labelled original names and optional Alexa aliases. Manual port and PIN overrides are tucked away under each approved host. Open **Health** to read the current local snapshot; **Advanced** contains polling, startup and diagnostic settings. Discovery still starts in the background. Opening a tab or searching does not change configuration; use Homebridge's Save button and restart the child bridge after edits. No changes were made to runtime command routing, identity checks, sensor refresh, endpoint IDs or default values.
+
 ### Temporary command tracing (v0.4.3)
 
-For suspected accessory mapping problems, enable **Diagnostic command tracing (temporary)** in plugin settings, save and restart the relay child bridge. Filter the Homebridge log for `Command trace`. Each command records its selected source, accessory name and alias, service ID and stable Matter UUID. The write entry shows the actual validated HAP host, port, accessory ID, characteristic ID and value; the accepted entry confirms the write returned successfully. For on/off commands the subsequent readback entry identifies the same service and its observed state (not proof of physical device action). Failed commands are logged without retrying writes. The trace never prints PINs or authentication headers. Disable tracing after testing.
+For suspected accessory mapping problems, open **Advanced** in plugin settings and enable **Diagnostic command tracing (temporary)**, save and restart the relay child bridge. Filter the Homebridge log for `Command trace`. Each command records its selected source, accessory name and alias, service ID and stable Matter UUID. The write entry shows the actual validated HAP host, port, accessory ID, characteristic ID and value; the accepted entry confirms the write returned successfully. For on/off commands the subsequent readback entry identifies the same service and its observed state (not proof of physical device action). Failed commands are logged without retrying writes. The trace never prints PINs or authentication headers. Disable tracing after testing.
 
 This diagnostic release does not change routing, device IDs, polling, endpoint registration, or pairing. Trace logging is off by default. If a command operates the wrong heater or other appliance, disconnect the physical loads before testing.
 
