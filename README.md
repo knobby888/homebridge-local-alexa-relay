@@ -2,18 +2,32 @@
 
 Experimental **v0.4.5**, for Homebridge **2.6.x (or compatible 2.x newer versions)**. No extra cloud service, Alexa skill, account, API key, subscription, or external discovery service. Alexa itself still uses Amazon's services for voice processing and may require internet for setup. Device commands from the Matter bridge are routed locally.
 
-## Known issue: Alexa+ temperature sensor readings
+## Known issue: Alexa temperature sensor update threshold (standard Alexa and Alexa+)
 
-**Suspected upstream Alexa+ bug — temperature values may be inaccurate or delayed in Alexa.**
+**Observed upstream reporting discrepancy: Alexa may retain an older temperature despite receiving the correct Matter reading.**
 
-On a real installation, discrepancies of around 0.3 °C in either direction were observed after upgrading to Alexa+. The same sensors had previously reported correctly in Alexa. In v0.4.2, the Homebridge source reading, value sent to Matter and local Matter readback were verified to agree, while Alexa continued to display different temperatures for some sensors.
+Testing on 26 December 2026 reproduced this with standard Alexa and Alexa+, with both Local Alexa Relay and NorthernMan54/homebridge-alexa. Directly connected Alexa sensors were reported to behave correctly. The Alexa app also rounded temperatures to 0.5 °C increments on the test installation; spoken readings had finer precision but sometimes differed from the true reading. These are separate observations.
 
-The observations point to a possible Alexa+ state-refresh, caching or display issue rather than a fixed sensor calibration error. The exact cause has not been confirmed by Amazon, and not every Alexa+ installation may be affected.
+A separate, Matter-only virtual temperature sensor (no source discovery, HAP polling or relay code) reproduced the issue. Changes around 0.5 °C or greater appeared to update Alexa, while smaller changes could remain stale. This is an observed threshold, not a documented Amazon setting or a universal guarantee.
 
-- Open Local Alexa Relay settings and select **Refresh health** to compare the direct source value, value sent to Matter and Matter readback.
-- If these values agree but Alexa differs, allow time for Alexa to refresh and try reopening the Alexa app or restarting the Echo controller. If practical, compare with the original Alexa experience.
-- Do not apply artificial temperature offsets or remove and re-pair accessories simply to compensate for this discrepancy.
-- Temperature polling and live updates remain enabled. Do not rely on Alexa's displayed temperature alone for temperature-critical monitoring or automations while this issue is unresolved.
+### Verified Matter evidence
+
+With Homebridge 2.6.0 and Matter.js 0.18.2, a controlled change from 20.60 °C to 20.70 °C produced these results:
+
+| Stage | Value |
+| --- | --- |
+| Diagnostic source | 20.70 °C |
+| Local Matter readback | 20.70 °C |
+| Outbound Matter Temperature Measurement (0x0402), MeasuredValue (0x0000) | 2070 (20.70 °C) |
+| Matter subscription responses | Six successful status responses at the same timestamp |
+| Alexa spoken reading | 20.4 °C (reported by tester) |
+
+The outbound Matter reports were decoded from the Homebridge debug log; the small change was transmitted and acknowledged by the subscribed Matter peers. This rules out a 0.5 °C suppression threshold in the diagnostic plugin or Homebridge's outgoing Matter reporting for that test. The evidence strongly suggests a downstream Alexa state-processing, update-filtering or caching issue, but does not identify Amazon's precise implementation or establish that every installation is affected. Amazon has not confirmed the cause or supplied a fix.
+
+- Open Local Alexa Relay settings and select **Refresh health** to compare the direct source value, the value sent to Matter and the local Matter readback.
+- Temperature reporting remains exact; the plugin does not round to 0.5 °C or deliberately delay small updates. Live events and the default five-second temperature/humidity fallback polling are unchanged.
+- Do not apply artificial offsets, inject false readings, repeatedly re-pair accessories or shorten polling to try to bypass a downstream threshold.
+- Do not rely on Alexa's displayed or spoken temperature alone for temperature-critical monitoring or automations while this issue is unresolved. Use the original sensor/source monitoring instead.
 
 ## Which devices?
 
