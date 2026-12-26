@@ -2,6 +2,19 @@
 
 Experimental **v0.4.2**, for Homebridge **2.6.x (or compatible 2.x newer versions)**. No extra cloud service, Alexa skill, account, API key, subscription, or external discovery service. Alexa itself still uses Amazon's services for voice processing and may require internet for setup. Device commands from the Matter bridge are routed locally.
 
+## Known issue: Alexa+ temperature sensor readings
+
+**Suspected upstream Alexa+ bug — temperature values may be inaccurate or delayed in Alexa.**
+
+On a real installation, discrepancies of around 0.3 °C in either direction were observed after upgrading to Alexa+. The same sensors had previously reported correctly in Alexa. In v0.4.2, the Homebridge source reading, value sent to Matter and local Matter readback were verified to agree, while Alexa continued to display different temperatures for some sensors.
+
+The observations point to a possible Alexa+ state-refresh, caching or display issue rather than a fixed sensor calibration error. The exact cause has not been confirmed by Amazon, and not every Alexa+ installation may be affected.
+
+- Open Local Alexa Relay settings and select **Refresh health** to compare the direct source value, value sent to Matter and Matter readback.
+- If these values agree but Alexa differs, allow time for Alexa to refresh and try reopening the Alexa app or restarting the Echo controller. If practical, compare with the original Alexa experience.
+- Do not apply artificial temperature offsets or remove and re-pair accessories simply to compensate for this discrepancy.
+- Temperature polling and live updates remain enabled. Do not rely on Alexa's displayed temperature alone for temperature-critical monitoring or automations while this issue is unresolved.
+
 ## Which devices?
 
 - **Existing Homebridge accessories:** selected lights (on/off, dimming, colour and colour temperature), switches, outlets, fans with writable speed, temperature/humidity/light/air-quality sensors, motion, occupancy, contact and water leak sensors. Sources must expose their local HAP API and run on this host or an explicitly approved private IPv4 LAN host. Discovers the main bridge and child bridges automatically, including Homebridge Dummy switches.
