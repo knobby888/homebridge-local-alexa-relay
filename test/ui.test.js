@@ -17,12 +17,12 @@ test('settings UI searches, adds, renames, refreshes and removes without losing 
   const dummy = {bridgeId:'AABBCC000002',bridgeName:'Child',port:12346,deviceId:'2.8',name:'Dummy switch',kind:'OnOffOutlet',type:'Switch'};
   let response = {items:[lamp,dummy],errors:[],bridgeCount:2}, saved, calls=0;
   w.homebridge = {
-    getPluginConfig:async()=>JSON.parse(JSON.stringify(old)), request:async()=>{ calls++;return response; },
+    getPluginConfig:async()=>JSON.parse(JSON.stringify(old)), request:async route=>{if(route==='/discover-cache')return null;calls++;return response;},
     updatePluginConfig:async blocks=>{saved=JSON.parse(JSON.stringify(blocks));},
     disableSaveButton(){},enableSaveButton(){},toast:{error(msg){throw Error(msg);}}
   };
   w.eval(fs.readFileSync(path.join(dir,'config.js'),'utf8'));
-  await w.eval(fs.readFileSync(path.join(dir,'settings.js'),'utf8'));
+  await w.eval(fs.readFileSync(path.join(dir,'settings.js'),'utf8'));await tick();
   assert.equal($('device').querySelectorAll('input[type=checkbox]').length,1);
   assert.match($('device').textContent,/Dummy switch.*Child.*Switch/);
   $('search').value='missing';$('search').dispatchEvent(new w.Event('input'));
@@ -58,12 +58,12 @@ test('UI approves a discovered Pi, searches remote devices and configures a manu
   let saved,requests=[];
   w.homebridge={
     getPluginConfig:async()=>[{platform:'LocalAlexaRelay',name:'Relay'}],
-    request:async(_path,payload)=>{requests.push(JSON.parse(JSON.stringify(payload)));return {items:payload.remoteHosts.length?[item]:[],candidates:[candidate],errors:[],bridgeCount:payload.remoteHosts.length};},
+    request:async(_path,payload)=>{if(_path==='/discover-cache')return null;requests.push(JSON.parse(JSON.stringify(payload)));return {items:payload.remoteHosts.length?[item]:[],candidates:[candidate],errors:[],bridgeCount:payload.remoteHosts.length};},
     updatePluginConfig:async blocks=>{saved=JSON.parse(JSON.stringify(blocks));},
     disableSaveButton(){},enableSaveButton(){},toast:{error(msg){throw Error(msg);}}
   };
   w.eval(fs.readFileSync(path.join(dir,'config.js'),'utf8'));
-  await w.eval(fs.readFileSync(path.join(dir,'settings.js'),'utf8'));
+  await w.eval(fs.readFileSync(path.join(dir,'settings.js'),'utf8'));await tick();
   assert.equal(requests[0].remoteHosts.length,0);
   $('host-candidate').value=host;$('host-candidate').dispatchEvent(new w.Event('change'));
   assert.equal($('host-ip').value,host);
@@ -98,12 +98,12 @@ test('bulk checklist preserves ticks across searches, drops stale ticks and adds
   const initial={platform:'LocalAlexaRelay',remoteHosts:[{host:remote.host,pin:'234-56-789'}],sources:[{id:'legacy',port:local.port,pin:'234-56-789',devices:[{deviceId:already.deviceId,expectedName:already.name,name:'My existing alias'}]}]};
   w.homebridge={
     getPluginConfig:async()=>[JSON.parse(JSON.stringify(initial))],
-    request:async()=>({items:response,errors:[],bridgeCount:2,candidates:[]}),
+    request:async route=>route==='/discover-cache'?null:({items:response,errors:[],bridgeCount:2,candidates:[]}),
     updatePluginConfig:async blocks=>{updates++;saved=JSON.parse(JSON.stringify(blocks));},
     disableSaveButton(){},enableSaveButton(){},toast:{error(msg){throw Error(msg);}}
   };
   w.eval(fs.readFileSync(path.join(dir,'config.js'),'utf8'));
-  await w.eval(fs.readFileSync(path.join(dir,'settings.js'),'utf8'));
+  await w.eval(fs.readFileSync(path.join(dir,'settings.js'),'utf8'));await tick();
   const search=value=>{$('search').value=value;$('search').dispatchEvent(new w.Event('input'));};
   const choices=()=>[...$('device').querySelectorAll('input[type=checkbox]')];
   assert.equal(choices().length,4);
@@ -143,7 +143,7 @@ test('settings remove only obsolete integrated tiles and relays while retaining 
     disableSaveButton(){},enableSaveButton(){},toast:{error(msg){throw Error(msg);}}
   };
   w.eval(fs.readFileSync(path.join(dir,'config.js'),'utf8'));
-  await w.eval(fs.readFileSync(path.join(dir,'settings.js'),'utf8'));
+  await w.eval(fs.readFileSync(path.join(dir,'settings.js'),'utf8'));await tick();
   await tick();
   assert.deepEqual(saved,[old]);
   assert.equal(w.document.getElementById('tile-temp'),null);
@@ -155,7 +155,34 @@ test('local health dashboard displays bridge state, counts and stale status',asy
   t.after(()=>dom.window.close());const w=dom.window,$=id=>w.document.getElementById(id);
   let snapshot={ready:true,stopped:false,updatedAt:Date.now(),sources:[{id:'main',host:'Local',selected:2,available:2,state:'online',events:'live',successful:20,failed:1,confirmed:18,unconfirmed:1,superseded:1,recoveries:2,lastCommandMs:3,lastVerification:'observed requested switch state'}]};
   w.homebridge={getPluginConfig:async()=>[{platform:'LocalAlexaRelay'}],request:async route=>route==='/health'?snapshot:{items:[],errors:[],bridgeCount:0},updatePluginConfig:async()=>{},disableSaveButton(){},enableSaveButton(){},toast:{error(){}}};
-  w.eval(fs.readFileSync(path.join(dir,'config.js'),'utf8'));await w.eval(fs.readFileSync(path.join(dir,'settings.js'),'utf8'));
+  w.eval(fs.readFileSync(path.join(dir,'config.js'),'utf8'));await w.eval(fs.readFileSync(path.join(dir,'settings.js'),'utf8'));await tick();
   $('refresh-health').click();await tick();assert.match($('health').textContent,/online.*20 accepted.*1 failed.*recoveries: 2/);
   snapshot={...snapshot,stopped:true};$('refresh-health').click();await tick();assert.match($('health').textContent,/Unknown \(stale\)/);
+});
+
+test('settings open while live discovery is pending; cached accessory preview cannot be added',async t=>{
+  const dom=new JSDOM(fs.readFileSync(path.join(dir,'index.html'),'utf8'),{runScripts:'outside-only'});
+  t.after(()=>dom.window.close());const w=dom.window,$=id=>w.document.getElementById(id);
+  const cached={bridgeId:'AABBCC000002',bridgeName:'Child',port:12346,deviceId:'2.8',name:'Cached Dummy',kind:'OnOffOutlet',type:'Switch'};
+  const live={...cached,name:'Live Dummy'};
+  let finish,saved;
+  w.homebridge={
+    getPluginConfig:async()=>[{platform:'LocalAlexaRelay',sources:[{id:'manual',port:12345,pin:'234-56-789',devices:[{deviceId:'2.8',expectedName:'Existing',name:'Existing alias'}]}]}],
+    request:async route=>route==='/discover-cache'?{items:[cached],candidates:[],bridgeCount:1}:new Promise(r=>finish=r),
+    updatePluginConfig:async blocks=>{saved=JSON.parse(JSON.stringify(blocks));},
+    disableSaveButton(){},enableSaveButton(){},toast:{error(msg){throw Error(msg);}}
+  };
+  w.eval(fs.readFileSync(path.join(dir,'config.js'),'utf8'));
+  await w.eval(fs.readFileSync(path.join(dir,'settings.js'),'utf8'));await tick();
+  assert.match($('selected').textContent,/Existing/);
+  assert.match($('device').textContent,/Cached Dummy/);
+  assert.equal($('device').querySelector('input').disabled,true);
+  assert.equal($('add').disabled,true);
+  const name=$('selected').querySelector('input');name.focus();name.value='Editing while scanning';
+  finish({items:[live],errors:[],bridgeCount:1,candidates:[]});await tick();
+  assert.match($('device').textContent,/Live Dummy/);
+  assert.equal($('device').querySelector('input').disabled,false);
+  assert.equal($('selected').querySelector('input').value,'Editing while scanning');
+  $('device').querySelector('input').click();$('add').click();await tick();
+  assert.equal(saved[0].sources[1].devices[0].expectedName,'Live Dummy');
 });

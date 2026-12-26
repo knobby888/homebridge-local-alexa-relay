@@ -146,6 +146,13 @@
         "minimum": 0,
         "maximum": 60,
         "default": 0
+      },
+      "sensorPollSeconds": {
+        "title": "Temperature and humidity fallback refresh (seconds)",
+        "type": "integer",
+        "minimum": 5,
+        "maximum": 120,
+        "default": 5
       }
     }
   },

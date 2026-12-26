@@ -1,6 +1,6 @@
 # Local Alexa Relay for Homebridge
 
-Experimental **v0.4.0**, for Homebridge **2.6.x (or compatible 2.x newer versions)**. No extra cloud service, Alexa skill, account, API key, subscription, or external discovery service. Alexa itself still uses Amazon's services for voice processing and may require internet for setup. Device commands from the Matter bridge are routed locally.
+Experimental **v0.4.1**, for Homebridge **2.6.x (or compatible 2.x newer versions)**. No extra cloud service, Alexa skill, account, API key, subscription, or external discovery service. Alexa itself still uses Amazon's services for voice processing and may require internet for setup. Device commands from the Matter bridge are routed locally.
 
 ## Which devices?
 
@@ -21,7 +21,7 @@ Alexa's support for individual Matter device types and commissioning may vary by
 Copy the supplied npm tarball to the Homebridge host, then from the shell in the directory containing it:
 
 ```sh
-npm install --prefix /var/lib/homebridge ./homebridge-local-alexa-relay-0.4.0.tgz
+npm install --prefix /var/lib/homebridge ./homebridge-local-alexa-relay-0.4.1.tgz
 ```
 
 The command above is for the Homebridge Raspberry Pi APT image and should be run as the Homebridge service user in its terminal. Use the administrative install method appropriate for your Homebridge environment (in Docker, install inside the container or use the UI terminal). Restart Homebridge. Locate Local Alexa Relay in Plugins; use its settings form or add its platform configuration to the existing `platforms` array. Do not overwrite your entire config.json.
@@ -81,6 +81,14 @@ For manual setup only:
 5. Repeat for additional sources or devices. Do **not** select any devices created by this plugin itself. Keep IDs unchanged across edits.
 
 The plugin subscribes to readable event-capable characteristics on selected services (enabled by default in v0.2.4). HAP notifications trigger a short coalesced, validated inventory refresh on the already-approved connection. If events are unsupported, rejected, or disconnected, periodic polling (default every 10 seconds) continues and the subscription is retried after a short cooldown. Actual latency varies and brief transitions may be coalesced or missed; keep native notifications for alarms. The plugin synchronizes real state to Matter and revalidates device identity before every write. It does not perform cloud discovery or change any source pairing. Source timeouts retain existing Matter endpoint IDs; source recovery needs no re-pair. HAP write errors are returned to the Matter controller rather than treated as success. Very large bridges may benefit from a longer polling interval (up to 120 seconds).
+
+### Faster settings and sensor freshness (v0.4.1)
+
+- Settings open after reading the plugin configuration, without waiting for the live network scan. A recent local discovery preview is displayed during the scan when available; cached results are read-only and cannot be selected until a successful live scan validates them. Discovery remains local, and the preview contains no PINs. Newly approved hosts trigger a new scan rather than accepting stale results.
+- Manually configured local source ports begin polling without waiting for automatic bridge discovery. Automatically discovered routes retain the existing mDNS safety checks and request deadlines. This release intentionally does not bypass cold-start discovery or shorten HAP timeouts.
+- Selected temperature/humidity sensors now have a separate fallback refresh interval (default **5 seconds**, configurable 5–120 seconds). The effective interval for sources with these sensors is the faster of the general and sensor intervals; other sources keep the general interval. Intermediate sensor polls reuse only a still-valid previously verified route, re-read the complete HAP inventory, and do not extend the route lifetime. Normal scans still resolve bridge identities. No new overlapping reads or writes are queued if the previous source poll is unfinished.
+- Live temperature and humidity events still trigger immediate refresh; normal polling is a fallback. Explicit reported sensor faults/inactive status or invalid readings make the service unavailable without inventing a zero value. A subsequent valid reading restores that same Matter endpoint. The health dashboard shows the last observed temperature or humidity and its readback age; the hardware's own measurement time or internal update rate is not available from this HAP interface.
+- The Alexa relay child bridge itself remains Matter-only capable; **HomeKit/HAP can stay disabled on this relay**. Keep the local HAP accessory-control API enabled on the source bridges that host your selected dummy switches and sensors.
 
 ### Reliability and local connection health (v0.4.0)
 

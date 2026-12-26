@@ -735,3 +735,110 @@ test('2000 alternating dummy-switch commands preserve order, identity and exact 
   assert.equal(c.definitions.size,1);assert.equal(c.removed.length,0);
   t.diagnostic('2000 mock LAN commands in '+((performance.now()-started)/1000).toFixed(2)+' seconds.');
 });
+
+test('temperature and humidity fault flags suppress readings, never fabricate zero',()=>{
+  const data=fixtures(),temp=data[0].services[2],hum=data[0].services[3];
+  temp.characteristics.push(ch('77',40,1,['pr','ev']));
+  hum.characteristics.push(ch('75',41,false,['pr','ev']));
+  assert.equal(discover(data).some(d=>d.kind==='TemperatureSensor'||d.kind==='HumiditySensor'),false);
+  temp.characteristics.at(-1).value=0;hum.characteristics.at(-1).value=true;
+  const items=discover(data);
+  assert.equal(items.find(d=>d.kind==='TemperatureSensor').clusters.temperatureMeasurement.measuredValue,2025);
+  assert.equal(items.find(d=>d.kind==='HumiditySensor').clusters.relativeHumidityMeasurement.measuredValue,5134);
+});
+
+test('temperature sensor fast polls reuse a verified route; other bridges retain normal refresh cadence',async t=>{
+  const sensor=await mockServer(t),dummy=await mockServer(t),c=context();
+  dummy.data=namedSwitch('Light Dummy');
+  const p=new LocalAlexaRelay(c.log,{pollSeconds:10,sensorPollSeconds:5,sources:[
+    {id:'sensor',bridgeId:childId,devices:[{deviceId:'2.11',expectedName:'Room temperature'},{deviceId:'2.14',expectedName:'Kitchen Lamp'}]},
+    {id:'switch',port:dummy.port,pin,devices:[{deviceId:'2.8',expectedName:'Light Dummy'}]}
+  ]},c.api);
+  t.after(()=>c.events.emit('shutdown'));
+  let resolves=0;
+  p.resolveSources=async()=>{resolves++;return {bridges:[{bridgeId:childId,port:sensor.port,pin}],remoteBridges:[]};};
+  await p.start();
+  const [s,d]=p.config.sources;
+  assert.equal(p.pollPeriod(s),5000);assert.equal(p.pollPeriod(d),10000);
+  const oldRoute=s.route.expires,oldDummy=d.health.lastScanAt;
+  // Simulate the five-second scheduler tick without waiting five seconds.
+  s.lastPollStartedAt=performance.now()-5100;s.lastFullPollStartedAt=s.lastPollStartedAt;
+  const tchar=sensor.data[0].services[2].characteristics[0];
+  tchar.value=19.82;
+  await p.cycle(false);
+  assert.equal(resolves,1,'intermediate sensor polling must not redo mDNS');
+  assert.equal(s.route.expires,oldRoute,'cached sensor read must not renew route TTL');
+  assert.equal(d.health.lastScanAt,oldDummy,'ordinary source must not fast poll');
+  assert.equal(c.state.get(p.uuid('source:sensor:2.11')+':temperatureMeasurement').measuredValue,1982);
+  assert.equal(s.sensorReadings.get('2.11').value,19.82);
+  sensor.data[0].services[2].characteristics.push(ch('77',50,1,['pr','ev']));
+  await p.scan(s);
+  assert.equal(s.sensorReadings.get('2.11').available,false);
+  assert.equal(s.sensorReadings.get('2.11').value,19.82);
+  assert.equal(c.state.get(p.uuid('source:sensor:2.11')+':bridgedDeviceBasicInformation').reachable,false);
+  sensor.data[0].services[2].characteristics.at(-1).value=0;tchar.value=20.1;
+  await p.scan(s);
+  assert.equal(s.sensorReadings.get('2.11').available,true);
+  assert.equal(c.state.get(p.uuid('source:sensor:2.11')+':temperatureMeasurement').measuredValue,2010);
+  assert.equal(c.state.get(p.uuid('source:sensor:2.11')+':bridgedDeviceBasicInformation').reachable,true);
+});
+
+test('live temperature change synchronizes without waiting for fallback poll; loss preserves reading and marks unavailable',async t=>{
+  const s=await mockServer(t,true),c=context();
+  const temp=s.data[0].services[2].characteristics[0];temp.perms=['pr','ev'];
+  const p=new LocalAlexaRelay(c.log,{pollSeconds:120,sensorPollSeconds:120,sources:[{id:'room',port:s.port,pin,devices:[{deviceId:'2.11',expectedName:'Room temperature'}]}]},c.api);
+  t.after(()=>c.events.emit('shutdown'));await p.start();
+  const wait=async pred=>{for(let i=0;i<100&&!pred();i++)await new Promise(r=>setTimeout(r,20));assert.ok(pred());};
+  await wait(()=>s.subscriptions.some(x=>x.iid===12));
+  temp.value=-3.47;s.event([{aid:2,iid:12,value:-3.47}]);
+  const key=p.uuid('source:room:2.11')+':temperatureMeasurement';
+  await wait(()=>c.state.get(key)?.measuredValue===-347);
+  assert.equal(p.config.sources[0].sensorReadings.get('2.11').value,-3.47);
+  s.fail=true;await p.scan(p.config.sources[0]);assert.equal(p.config.sources[0].sensorReadings.get('2.11').available,false);
+  assert.equal(c.state.get(key).measuredValue,-347);
+  assert.equal(s.writes.length,0);
+});
+
+test('discovery preview cache stores no credentials and isolates approval topology',async t=>{
+  const storage=await fs.mkdtemp(path.join(os.tmpdir(),'relay-discovery-'));
+  t.after(()=>fs.rm(storage,{recursive:true,force:true}));
+  const {readCache,writeCache}=require('../lib/discovery-cache');
+  const hosts=validateHosts([{host:hostA,pin}]);
+  const response={bridgeCount:1,items:[{host:hostA,bridgeId:remoteId,port:1234,deviceId:'2.8',name:'Dummy',kind:'OnOffOutlet',pin}],candidates:[{host:hostA,bridgeId:remoteId,port:1234,name:'Pi',pin}],errors:[{message:pin}]};
+  await writeCache(storage,hosts,response);
+  const cache=await readCache(storage,hosts);
+  assert.equal(cache.items[0].name,'Dummy');
+  assert.equal(JSON.stringify(cache).includes(pin),false);
+  assert.equal(await readCache(storage,[]),null);
+  const raw=await fs.readFile(path.join(storage,'local-alexa-relay-discovery.json'),'utf8');
+  assert.equal(raw.includes(pin),false);
+});
+
+test('fixed local sources start while unrelated automatic discovery is still pending',async t=>{
+  const direct=await mockServer(t),auto=await mockServer(t),c=context();
+  const p=new LocalAlexaRelay(c.log,{sources:[
+    {id:'direct',port:direct.port,pin,devices:[{deviceId:'2.8',expectedName:'Kitchen Lamp'}]},
+    {id:'auto',bridgeId:childId,devices:[{deviceId:'2.8',expectedName:'Kitchen Lamp'}]}
+  ]},c.api);
+  t.after(()=>c.events.emit('shutdown'));
+  let resolve;p.resolveSources=()=>new Promise(r=>resolve=r);
+  const started=p.start();
+  try{
+    for(let i=0;i<100&&!c.definitions.has(p.uuid('source:direct:2.8'));i++)await new Promise(r=>setTimeout(r,10));
+    assert.ok(c.definitions.has(p.uuid('source:direct:2.8')));
+    assert.equal(c.definitions.has(p.uuid('source:auto:2.8')),false);
+  }finally{resolve({bridges:[{bridgeId:childId,port:auto.port,pin}],remoteBridges:[]});await started;}
+  assert.equal(c.definitions.size,2);
+});
+test('five-second temperature fallback really updates with live events disabled',async t=>{
+  const s=await mockServer(t),c=context();
+  const p=new LocalAlexaRelay(c.log,{liveUpdates:false,pollSeconds:120,sources:[{id:'room',port:s.port,pin,devices:[{deviceId:'2.11',expectedName:'Room temperature'}]}]},c.api);
+  t.after(()=>c.events.emit('shutdown'));await p.start();
+  const key=p.uuid('source:room:2.11')+':temperatureMeasurement';
+  s.data[0].services[2].characteristics[0].value=24.36;
+  const started=Date.now();
+  while(c.state.get(key)?.measuredValue!==2436&&Date.now()-started<8000)await new Promise(r=>setTimeout(r,50));
+  assert.equal(c.state.get(key)?.measuredValue,2436);
+  assert.equal(s.writes.length,0);
+  t.diagnostic('Temperature fallback updated after '+(Date.now()-started)+' ms with general refresh at 120 seconds.');
+});

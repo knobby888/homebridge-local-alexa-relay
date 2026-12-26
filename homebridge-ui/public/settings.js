@@ -12,7 +12,7 @@
     b.type = 'button'; b.addEventListener('click', fn); return b;
   };
   let blocks, config, items = [], candidates = [], shown = [], scanned = false, busy = false;
-  let queue = Promise.resolve(), revision = 0;
+  let queue = Promise.resolve(), revision = 0, refreshAgain=false;
   function change() {
     const snapshot = JSON.parse(JSON.stringify(blocks));
     const current = ++revision;
@@ -41,9 +41,9 @@
     const n = checked.size;
     $('pending-count').textContent = n + ' checked';
     $('add').textContent = n ? 'Add ' + n + (n===1?' accessory':' accessories') : 'Add selected accessories';
-    $('add').disabled = busy || !n;
+    $('add').disabled = busy || !scanned || !n;
     $('clear-choices').disabled = !n;
-    $('select-visible').disabled = busy || !shown.some(item=>!checked.has(keyOf(item)));
+    $('select-visible').disabled = busy || !scanned || !shown.some(item=>!checked.has(keyOf(item)));
   }
   function renderChoices() {
     const available = availableChoices();
@@ -57,7 +57,7 @@
       const label = el('label',undefined,'d-flex align-items-center border-bottom py-2 px-1 mb-0');
       label.style.cursor = 'pointer';
       const box = el('input',undefined,'form-check-input mr-2');
-      box.type = 'checkbox'; box.checked = checked.has(key); box.style.flexShrink='0'; box.style.marginRight='0.75rem';
+      box.type = 'checkbox'; box.disabled=busy||!scanned; box.checked = checked.has(key); box.style.flexShrink='0'; box.style.marginRight='0.75rem';
       const details=el('span',undefined,'flex-grow-1');
       details.append(el('strong',item.name),el('span',(item.host ? (item.hostName || item.host) + ' / ' : '') + item.bridgeName + ' · ' + (item.type || item.kind) + ' (' + item.deviceId + ')','d-block small text-muted'));
       box.addEventListener('change',()=>{
@@ -69,7 +69,9 @@
     updateChoiceButtons();
   }
   function renderSelected() {
-    const list = $('selected'); list.replaceChildren(); let n = 0;
+    const list = $('selected'); const active=document.activeElement;
+    const editing=list.contains(active)&&active?.dataset?.selectionKey?{key:active.dataset.selectionKey,value:active.value,start:active.selectionStart,end:active.selectionEnd}:null;
+    list.replaceChildren(); let n = 0,restore;
     for (const source of config.sources || []) {
       for (const d of source.devices || []) {
         n++;
@@ -85,13 +87,15 @@
         card.append(row,el('div', (match?.hostName ? match.hostName + ' / ' : source.host ? source.host + ' / ' : '') + (match?.bridgeName || source.id) + ' · ' + d.deviceId +
           (scanned && !match ? ' · Not found in latest scan' : ''),'small text-muted mb-2'));
         const inp = el('input',undefined,'form-control form-control-sm');
-        inp.value = d.name || ''; inp.placeholder = d.expectedName; inp.setAttribute('aria-label','Alexa name for '+d.expectedName);
+        inp.dataset.selectionKey=JSON.stringify([source.id,d.deviceId]);
+        inp.value = d.name || ''; if(editing?.key===inp.dataset.selectionKey){inp.value=editing.value;restore=inp;} inp.placeholder = d.expectedName; inp.setAttribute('aria-label','Alexa name for '+d.expectedName);
         inp.addEventListener('change',() => { d.name = inp.value.trim(); change(); });
         card.append(inp); list.append(card);
       }
     }
     $('count').textContent = '(' + n + ')';
     if (!n) list.append(el('p','No accessories selected.','text-muted small'));
+    if(restore){restore.focus();restore.setSelectionRange(editing.start,editing.end);}
   }
   function validIP(ip) {
     const parts = ip.split('.');
@@ -102,9 +106,10 @@
   const validPIN = pin => /^\d{3}-\d{2}-\d{3}$/.test(pin);
   function invalidateHost(host) {
     items = items.filter(i => i.host !== host);
+    if(busy)refreshAgain=true;
     renderChoices(); renderSelected();
   }
-  function renderHosts() {
+  function renderHosts(refreshCards=true) {
     const picker = $('host-candidate');
     picker.replaceChildren();
     const placeholder = el('option','Pick a host or enter its IP below'); placeholder.value=''; picker.append(placeholder);
@@ -116,6 +121,7 @@
     for (const [host,cs] of groups) {
       const o=el('option',host+' — '+cs.map(c=>c.name).join(', ')); o.value=host; picker.append(o);
     }
+    if(!refreshCards)return;
     const list=$('approved-hosts'); list.replaceChildren();
     for (const h of config.remoteHosts || []) {
       const card=el('div',undefined,'border rounded p-2 mb-3');
@@ -176,27 +182,52 @@
         card.append(el('div','Commands: '+src.successful+' accepted · '+src.failed+' failed · last '+(src.lastCommandMs??'—')+' ms'));
         card.append(el('div','Switch readbacks: '+src.confirmed+' observed · '+src.unconfirmed+' not observed · '+(src.superseded||0)+' superseded · recoveries: '+src.recoveries));
         card.append(el('div','Last verification: '+src.lastVerification,'text-muted'));
+        for(const sensor of src.sensors||[]){
+          const age=sensor.lastAt?Math.max(0,Math.round((Date.now()-sensor.lastAt)/1000)):null;
+          const value=Number.isFinite(sensor.value)?sensor.value.toFixed(2)+(sensor.kind==='TemperatureSensor'?' °C':'%'):'—';
+          const fresh=!stale&&src.state==='online'&&sensor.available&&age!==null&&age<=Math.max(15,2*(src.pollSeconds||5)+5);
+          card.append(el('div',sensor.name+': '+value+' · '+(fresh?'last read '+age+'s ago':'stale / unavailable'+(age!==null?' · last read '+age+'s ago':'')),fresh?'small':'small text-warning'));
+        }
         list.append(card);
       }
     }catch{list.textContent='Unable to read local health data.';}finally{btn.disabled=false;}
   }
-  async function refresh() {
-    if (busy) return;
-    busy = true; updateChoiceButtons(); $('refresh').disabled = true; $('status').textContent = 'Scanning local bridges…';
+  async function refresh(first=false) {
+    if (busy) {refreshAgain=true;return;}
+    busy = true; scanned=false; renderChoices(); $('refresh').disabled = true; $('status').textContent = 'Scanning local bridges in the background…';
     $('warnings').replaceChildren();
+    const approved=JSON.parse(JSON.stringify(config.remoteHosts||[]));
+    const sameApprovals=()=>JSON.stringify(config.remoteHosts||[])===JSON.stringify(approved);
+    let completed=false;
+    if(first===true){
+      // A stale cache is only a preview, never a basis for adding accessories.
+      Promise.resolve().then(()=>homebridge.request('/discover-cache',{remoteHosts:approved})).then(cached=>{
+        if(completed||!busy||!sameApprovals()||!cached||!Array.isArray(cached.items))return;
+        items=cached.items.filter(i=>!i.host||approved.some(h=>h.host===i.host));
+        candidates=cached.candidates||[];
+        $('status').textContent='Last scan: '+items.length+' accessories · refreshing in background…';
+        renderHosts(false);renderChoices();
+      }).catch(()=>{});
+    }
     try {
-      const approved = JSON.parse(JSON.stringify(config.remoteHosts || []));
       const result = await homebridge.request('/discover',{remoteHosts:approved});
-      items = result.items.filter(i=>!i.host || (config.remoteHosts || []).some(h=>h.host===i.host) && JSON.stringify(config.remoteHosts || [])===JSON.stringify(approved));
-      candidates = result.candidates || []; scanned = true;
-      $('status').textContent = items.length + ' compatible accessories · ' + result.bridgeCount + ' configured bridges';
-      for (const e of result.errors) $('warnings').append(el('div',e.bridgeName + ': ' + e.message));
-      if (!items.length) $('warnings').append(el('p','Check that Homebridge and child bridges are running with UI accessory control enabled.'));
-      renderHosts(); renderChoices(); renderSelected();
-    } catch (e) {
-      $('status').textContent = 'Discovery failed. Existing selections have not changed.';
-      $('warnings').append(el('p',e?.message || 'Check Homebridge logs and try Refresh again.'));
-    } finally { busy = false; $('refresh').disabled = false; updateChoiceButtons(); }
+      completed=true;
+      if(!sameApprovals()){refreshAgain=true;return;}
+      items=result.items.filter(i=>!i.host||approved.some(h=>h.host===i.host));
+      candidates=result.candidates||[];scanned=true;
+      $('status').textContent=items.length+' compatible accessories · '+result.bridgeCount+' configured bridges';
+      for(const e of result.errors)$('warnings').append(el('div',e.bridgeName+': '+e.message));
+      if(!items.length)$('warnings').append(el('p','Check that source Homebridge bridges are running with UI accessory control enabled.'));
+      renderHosts(false);renderSelected();
+    }catch(e){
+      completed=true;
+      $('status').textContent='Discovery failed. Existing selections have not changed. Refresh to retry.';
+      $('warnings').append(el('p',e?.message||'Check Homebridge logs and try Refresh again.'));
+    }finally{
+      busy=false;$('refresh').disabled=false;
+      renderChoices();
+      if(refreshAgain){refreshAgain=false;void refresh();}
+    }
   }
   try {
     blocks = await homebridge.getPluginConfig();
@@ -209,6 +240,8 @@
     }
     $('platform-name').value = config.name || 'Local Alexa Relay';
     $('poll').value = config.pollSeconds ?? 10;
+    $('sensor-poll').value=config.sensorPollSeconds??5;
+    $('sensor-poll').addEventListener('change',()=>{const n=Number($('sensor-poll').value);if(!Number.isInteger(n)||n<5||n>120){$('sensor-poll').value=config.sensorPollSeconds??5;return;}config.sensorPollSeconds=n;change();});
     $('live-updates').checked = config.liveUpdates !== false;
     $('startup-delay').value = config.startupDelay ?? 0;
     $('live-updates').addEventListener('change',()=>{config.liveUpdates=$('live-updates').checked;change();});
@@ -233,7 +266,7 @@
       else config.remoteHosts.push({host,pin,name,bridges:[]});
       $('host-pin').value=''; change(); invalidateHost(host); renderHosts(); refresh();
     });
-    $('refresh').addEventListener('click',refresh);
+    $('refresh').addEventListener('click',()=>refresh());
     $('refresh-health').addEventListener('click',refreshHealth);
     $('search').addEventListener('input',renderChoices);
     $('select-visible').addEventListener('click',()=>{
@@ -242,7 +275,7 @@
     });
     $('clear-choices').addEventListener('click',()=>{ checked.clear(); renderChoices(); });
     $('add').addEventListener('click',()=>{
-      if (busy) return;
+      if (busy||!scanned) return;
       let added = 0;
       for (const item of availableChoices()) {
         if (checked.has(keyOf(item)) && relayConfig.addDevice(config,item)) added++;
@@ -251,7 +284,7 @@
       if (added) change();
       renderChoices(); renderSelected();
     });
-    renderHosts(); renderChoices(); renderSelected(); await refresh();
+    renderHosts(); renderChoices(); renderSelected(); void refresh(true);
   } catch (e) {
     $('status').textContent = 'Unable to load settings: ' + (e?.message || 'unknown error');
   }

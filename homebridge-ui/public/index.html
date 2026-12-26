@@ -61,6 +61,11 @@
     <label for="poll">Fallback state refresh interval (seconds)</label>
     <input id="poll" class="form-control" type="number" min="5" max="120" step="1" />
   </div>
+  <div class="form-group mb-3">
+    <label for="sensor-poll">Temperature / humidity fallback refresh (seconds)</label>
+    <input id="sensor-poll" class="form-control" type="number" min="5" max="120" step="1" />
+    <p class="small text-muted">Only bridges with selected temperature or humidity sensors use the faster interval.</p>
+  </div>
   <div class="form-check mb-3">
     <input id="live-updates" type="checkbox" class="form-check-input" />
     <label for="live-updates" class="form-check-label">Live accessory updates (HAP events)</label>

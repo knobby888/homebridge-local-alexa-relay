@@ -49,9 +49,11 @@ function validateConfig(config) {
   });
   const pollSeconds = Number(c.pollSeconds ?? 10);
   if (!Number.isFinite(pollSeconds) || pollSeconds < 5 || pollSeconds > 120) throw Error('pollSeconds must be between 5 and 120');
+  const sensorPollSeconds=Number(c.sensorPollSeconds??5);
+  if(!Number.isInteger(sensorPollSeconds)||sensorPollSeconds<5||sensorPollSeconds>120)throw Error('sensorPollSeconds must be between 5 and 120');
   const startupDelay = Number(c.startupDelay ?? 0);
   if (!Number.isInteger(startupDelay) || startupDelay < 0 || startupDelay > 60) throw Error('startupDelay must be 0–60 seconds');
-  return {sources, remoteHosts, pollMs:pollSeconds * 1000, liveUpdates:c.liveUpdates !== false, startupDelay};
+  return {sources, remoteHosts, pollMs:pollSeconds * 1000, sensorPollMs:sensorPollSeconds*1000, liveUpdates:c.liveUpdates !== false, startupDelay};
 }
 module.exports.validateConfig = validateConfig;
 
@@ -70,7 +72,7 @@ class LocalAlexaRelay {
     this.ready = false;
     try { this.config = validateConfig(config); }
     catch (e) { log.error('Configuration error: ' + e.message); return; }
-    for(const source of this.config.sources)initHealth(source);
+    for(const source of this.config.sources){initHealth(source);source.sensorReadings=new Map();}
     this.health=new Health(this);
     if (Array.isArray(config?.tiles) && config.tiles.length) log.info('Temperature Tiles integration has been removed. Standalone Temperature Tile is unaffected.');
     if (Array.isArray(config?.relays) && config.relays.length) log.warn('Built-in Apple Home automation relays have been removed. External Homebridge Dummy switches are unaffected.');
@@ -104,33 +106,62 @@ class LocalAlexaRelay {
       this.timer=setTimeout(()=>this.cycle(),this.config.startupDelay*1000);this.timer.unref?.();
     } else await this.cycle();
   }
-  async cycle() {
-    if (this.stopped) return;
-    // Schedule independently of source completion. A slow/offline source must
-    // not stop other bridges from polling. Each source still has one serial queue.
+  pollPeriod(source) {
+    const sensorKinds=['TemperatureSensor','HumiditySensor'];
+    const hasSensor=[...source.devices.keys()].some(id=>source.sensorReadings.has(id)||sensorKinds.includes(this.matterCache.get(this.uuid('source:'+source.id+':'+id))?.context?.kind));
+    return hasSensor?Math.min(this.config.pollMs,this.config.sensorPollMs):this.config.pollMs;
+  }
+  async cycle(force=true) {
+    if(this.stopped)return;
+    // A faster sensor cadence is independent of ordinary sources; no duplicate
+    // scans for a source already scanning or recovering.
     clearTimeout(this.timer);
     if(this.config.sources.length){
-      this.timer=setTimeout(()=>this.cycle(),this.config.pollMs);
+      this.timer=setTimeout(()=>this.cycle(false),1000);
       this.timer.unref?.();
     }
-    if(this.resolvingCycle)return;
-    const pending=this.config.sources.filter(s=>!s.pollQueued&&!s.recoverQueued);
-    if(!pending.length)return;
-    this.resolvingCycle=true;
-    let resolved;
-    try {
-      if(pending.some(s=>s.bridgeId||s.host)){
-        try{resolved=await this.resolveSources();}
-        catch{resolved={bridges:[],remoteBridges:[]};}
-      }
-    }finally{this.resolvingCycle=false;}
-    if(this.stopped)return;
-    await Promise.all(pending.filter(s=>!s.pollQueued&&!s.recoverQueued).map(s=>{
-      s.pollQueued=true;
-      return this.enqueue(s,()=>this.scan(s,resolved)).catch(e=>{
+    const now=performance.now();
+    const pending=this.config.sources.filter(s=>!s.pollQueued&&!s.recoverQueued&&(force||s.lastPollStartedAt===undefined||now-s.lastPollStartedAt>=this.pollPeriod(s)-10));
+    const launch=(s,resolved,connection)=>{
+      if(this.stopped||s.pollQueued||s.recoverQueued)return Promise.resolve();
+      s.pollQueued=true;s.lastPollStartedAt=now;
+      if(!connection)s.lastFullPollStartedAt=now;
+      return this.enqueue(s,()=>this.scan(s,resolved,connection)).catch(e=>{
         if(!this.stopped)this.log.warn('Source '+s.id+' refresh failed: '+e.message);
       }).finally(()=>{s.pollQueued=false;});
-    }));
+    };
+    // Fixed local manual sources need no mDNS and can start immediately.
+    const manual=pending.filter(s=>!s.bridgeId&&!s.host).map(s=>launch(s));
+    const automatic=pending.filter(s=>s.bridgeId||s.host);
+    // Intermediate sensor-only polls may reuse a still-verified route without
+    // extending its TTL. A normal full poll continues resolving bridge identity.
+    const quick=automatic.filter(s=>!force&&s.route?.expires>now&&s.lastFullPollStartedAt!==undefined&&now-s.lastFullPollStartedAt<this.config.pollMs-10);
+    const quickScans=quick.map(s=>launch(s,undefined,s.route.connection));
+    const full=automatic.filter(s=>!quick.includes(s));
+    let auto=[];
+    if(full.length&&!this.resolvingCycle){
+      this.resolvingCycle=true;
+      let resolved;
+      try{resolved=await this.resolveSources();}
+      catch{resolved={bridges:[],remoteBridges:[]};}
+      finally{this.resolvingCycle=false;}
+      auto=full.map(s=>launch(s,resolved));
+    }
+    await Promise.all([...manual,...quickScans,...auto]);
+  }
+  recordSensors(source,fresh) {
+    for(const [id,selection] of source.devices){
+      const d=fresh.get(id);
+      const old=source.sensorReadings.get(id);
+      const cached=this.matterCache.get(this.uuid('source:'+source.id+':'+id));
+      const kind=d?.kind||old?.kind||cached?.context?.kind;
+      if(kind!=='TemperatureSensor'&&kind!=='HumiditySensor')continue;
+      const reading=d?.clusters[kind==='TemperatureSensor'?'temperatureMeasurement':'relativeHumidityMeasurement']?.measuredValue;
+      const identity=this.registered.get(this.uuid('source:'+source.id+':'+id))?.identity||cached?.context?.identity;
+      if(Number.isFinite(reading)&&(!identity||identity===d.identity)){
+        source.sensorReadings.set(id,{name:selection.name||selection.expectedName,kind,value:reading/100,lastAt:Date.now(),available:true});
+      }else source.sensorReadings.set(id,{name:selection.name||selection.expectedName,kind,value:old?.value??null,lastAt:old?.lastAt||0,available:false});
+    }
   }
   scheduleRecovery(source) {
     if(this.stopped||source.recoveryTimer||source.recoverQueued)return;
@@ -150,8 +181,8 @@ class LocalAlexaRelay {
   }
   watchdog(now=Date.now()) {
     if(this.stopped||now<(this.startupUntil||0))return;
-    const limit=Math.max(45000,this.config.pollMs+30000);
     for(const s of this.config.sources){
+      const limit=Math.max(45000,this.pollPeriod(s)+30000);
       if(now-(s.health.lastScanAt||this.health.startedAt)>limit){
         if(s.health.state!=='stale'&&s.health.state!=='offline'){
           s.health.state='stale';
@@ -335,6 +366,7 @@ class LocalAlexaRelay {
           await this.markAvailable(uuid,false);
         }
       }
+      this.recordSensors(source,fresh);
       if(source.health.state==='offline'||source.health.state==='stale')source.health.recoveries++;
       source.health.state='online';source.health.lastScanAt=Date.now();source.health.scanMs=Math.round(performance.now()-begun);
       source.recoveryAttempts=0;clearTimeout(source.recoveryTimer);source.recoveryTimer=undefined;
@@ -346,6 +378,7 @@ class LocalAlexaRelay {
       source.route=undefined;
       source.health.state='offline';source.health.scanMs=Math.round(performance.now()-begun);
       this.recordVerification(source,new Map());
+      this.recordSensors(source,new Map());
       this.scheduleRecovery(source);
       this.stopEvents(source);
       if (source.lastError !== e.message) this.log.warn('Source ' + source.id + ' unavailable: ' + e.message);

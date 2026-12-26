@@ -2,17 +2,23 @@
 const {HomebridgePluginUiServer} = require('@homebridge/plugin-ui-utils');
 const {discoverAccessories} = require('../lib/bridges');
 const {readHealth}=require('../lib/health');
+const {readCache,writeCache}=require('../lib/discovery-cache');
 const {validateHosts} = require('../lib/lan');
 class RelayUi extends HomebridgePluginUiServer {
   constructor() {
     super();
-    let pending;
-    this.onRequest('/discover', async payload => {
-      const hosts = validateHosts(payload?.remoteHosts);
-      // Serialize requests, but never return the result for a different approval list.
-      if (pending) await pending.catch(() => {});
-      pending = discoverAccessories(this.homebridgeConfigPath,undefined,undefined,hosts);
-      try { return await pending; } finally { pending = undefined; }
+    let queue=Promise.resolve();
+    this.onRequest('/discover-cache',payload=>readCache(this.homebridgeStoragePath,validateHosts(payload?.remoteHosts)));
+    this.onRequest('/discover',payload=>{
+      const hosts=validateHosts(payload?.remoteHosts);
+      // Different host approvals never share a response; queue every scan.
+      const next=queue.catch(()=>{}).then(async()=>{
+        const result=await discoverAccessories(this.homebridgeConfigPath,undefined,undefined,hosts);
+        await writeCache(this.homebridgeStoragePath,hosts,result);
+        return result;
+      });
+      queue=next.catch(()=>{});
+      return next;
     });
     this.onRequest('/health',()=>readHealth(this.homebridgeStoragePath));
     this.ready();
