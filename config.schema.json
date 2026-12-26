@@ -61,6 +61,13 @@
                   "name": {
                     "title": "Alexa name (optional)",
                     "type": "string"
+                  },
+                  "lightProfile": {
+                    "title": "Optional native colour profile",
+                    "type": "string",
+                    "enum": [
+                      "color"
+                    ]
                   }
                 }
               }
@@ -144,6 +151,89 @@
                   }
                 }
               }
+            }
+          }
+        }
+      },
+      "liveUpdates": {
+        "title": "Live HAP updates",
+        "type": "boolean",
+        "default": true
+      },
+      "startupDelay": {
+        "title": "Startup discovery delay (seconds)",
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 60,
+        "default": 0
+      },
+      "tiles": {
+        "title": "Temperature Tiles",
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "required": true
+            },
+            "name": {
+              "type": "string",
+              "required": true
+            },
+            "temperature": {
+              "type": "object",
+              "properties": {
+                "sourceId": {
+                  "type": "string",
+                  "title": "Source ID",
+                  "required": true
+                },
+                "deviceId": {
+                  "type": "string",
+                  "title": "Service ID",
+                  "required": true
+                },
+                "expectedName": {
+                  "type": "string",
+                  "title": "Expected name",
+                  "required": true
+                }
+              }
+            },
+            "humidity": {
+              "type": "object",
+              "properties": {
+                "sourceId": {
+                  "type": "string",
+                  "title": "Source ID",
+                  "required": true
+                },
+                "deviceId": {
+                  "type": "string",
+                  "title": "Service ID",
+                  "required": true
+                },
+                "expectedName": {
+                  "type": "string",
+                  "title": "Expected name",
+                  "required": true
+                }
+              }
+            },
+            "offset": {
+              "type": "number",
+              "minimum": -20,
+              "maximum": 20,
+              "default": 0
+            },
+            "units": {
+              "type": "string",
+              "enum": [
+                "C",
+                "F"
+              ],
+              "default": "C"
             }
           }
         }

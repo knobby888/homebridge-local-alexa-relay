@@ -33,7 +33,7 @@ function context() {
     on:events.on.bind(events), isMatterEnabled:()=>true,isHapEnabled:()=>true,
     hap:{uuid:{generate:x=>x}},
     matter:{
-      deviceTypes:Object.fromEntries(['DimmableLight','OnOffOutlet','OnOffLight','TemperatureSensor','HumiditySensor','ContactSensor','MotionSensor','LeakSensor'].map(x=>[x,x])),
+      deviceTypes:Object.fromEntries(['DimmableLight','OnOffOutlet','OnOffLight','TemperatureSensor','HumiditySensor','ContactSensor','MotionSensor','LeakSensor','Fan','LightSensor','AirQualitySensor','ColorTemperatureLight','ExtendedColorLight'].map(x=>[x,x])),
       async registerPlatformAccessories(_p,_pl,items){items.forEach(x=>definitions.set(x.UUID,x));},
       async unregisterPlatformAccessories(_p,_pl,items){removed.push(...items);},
       async updateAccessoryState(uuid,name,attrs){updates.push({uuid,name,attrs});state.set(uuid+':'+name,attrs);}
@@ -42,7 +42,8 @@ function context() {
   return {api,log,events,definitions,updates,removed,state};
 }
 
-async function mockServer(t) {
+async function mockServer(t, live=false) {
+  const eventSockets=new Set(), subscriptions=[];
   let data = fixtures(), fail = false, writes = [], denied = false;
   const server = http.createServer((req,res)=>{
     if(req.headers.authorization!==pin){res.writeHead(470).end();return;}
@@ -52,7 +53,14 @@ async function mockServer(t) {
     }
     if(req.method==='PUT'&&req.url==='/characteristics'){
       let body=''; req.on('data',x=>body+=x);req.on('end',()=>{
-        const values=JSON.parse(body).characteristics;writes.push(...values);
+        const values=JSON.parse(body).characteristics;
+        if(values.every(v=>v.ev===true && !Object.hasOwn(v,'value'))){
+          subscriptions.push(...values);
+          if(live){eventSockets.add(req.socket);req.socket.on('close',()=>eventSockets.delete(req.socket));res.writeHead(204,{'Connection':'keep-alive'}).end();}
+          else res.writeHead(204,{'Connection':'close'}).end();
+          return;
+        }
+        writes.push(...values);
         if(denied){res.writeHead(207).end(JSON.stringify({characteristics:values.map(v=>({...v,status:-70402}))}));return;}
         for(const v of values) {
           const c=data.find(a=>a.aid===v.aid)?.services.flatMap(s=>s.characteristics).find(c=>c.iid===v.iid);
@@ -64,8 +72,10 @@ async function mockServer(t) {
     res.writeHead(404).end();
   });
   await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
-  t.after(()=>new Promise(resolve=>server.close(resolve)));
-  return {port:server.address().port,pin,writes,get data(){return data},set data(v){data=v},set fail(v){fail=v},set denied(v){denied=v}};
+  t.after(()=>new Promise(resolve=>{for(const socket of eventSockets)socket.destroy();server.close(resolve);}));
+  return {port:server.address().port,pin,writes,subscriptions,eventSockets,
+    event(values){const body=JSON.stringify({characteristics:values});const packet='EVENT/1.0 200 OK\r\nContent-Type: application/hap+json\r\nContent-Length: '+Buffer.byteLength(body)+'\r\n\r\n'+body;for(const socket of eventSockets){socket.write(packet.slice(0,17));socket.write(packet.slice(17));}},
+    get data(){return data},set data(v){data=v},set fail(v){fail=v},set denied(v){denied=v}};
 }
 
 test('maps only supported service types and conversions',()=>{
@@ -448,4 +458,200 @@ test('selected leak sensor syncs wet/dry, retains last state when unavailable, a
   assert.deepEqual(c.state.get(d.UUID+':booleanState'),{stateValue:false});
   assert.equal(s.writes.length,0);
   assert.equal(c.removed.length,0);
+});
+
+async function eventually(fn,ms=2000) {
+  const end=Date.now()+ms;
+  while(Date.now()<end){if(fn())return;await new Promise(r=>setTimeout(r,15));}
+  assert.ok(fn(),'condition did not become true before timeout');
+}
+test('real TCP HAP event stream triggers selected leak sensor updates before fallback poll',async t=>{
+  const s=await mockServer(t,true),c=context();s.data=leakFixture(0);
+  // An unrelated readable event characteristic must not be subscribed.
+  s.data.push({aid:9,services:[service('49',8,[ch('25',9,false,['pr','pw','ev'])])]});
+  const p=new LocalAlexaRelay(c.log,{pollSeconds:120,sources:[{id:'main',port:s.port,pin,devices:[{deviceId:'7.8',expectedName:'Kitchen floor'}]}]},c.api);
+  t.after(()=>c.events.emit('shutdown'));
+  await p.start();
+  await eventually(()=>p.config.sources[0].monitor?.session?.ready);
+  assert.deepEqual(s.subscriptions,[{aid:7,iid:9,ev:true}]);
+  const d=[...c.definitions.values()][0];
+  s.data=leakFixture(1);
+  s.event([{aid:9,iid:9,value:true}]);await new Promise(r=>setTimeout(r,120));
+  assert.equal(c.state.get(d.UUID+':booleanState').stateValue,false);
+  s.event([{aid:7,iid:9,value:1}]);
+  await eventually(()=>c.state.get(d.UUID+':booleanState').stateValue===true);
+  assert.equal(s.writes.length,0);
+  for(const sock of s.eventSockets)sock.destroy();
+  await eventually(()=>!p.config.sources[0].monitor);
+  s.data=leakFixture(0);await p.scan(p.config.sources[0]);
+  assert.equal(c.state.get(d.UUID+':booleanState').stateValue,false);
+  assert.equal(c.definitions.size,1);
+});
+test('live update controls default on, allow opt out, and startup delay is bounded',async t=>{
+  const s=await mockServer(t,true),c=context();s.data=leakFixture(0);
+  const p=new LocalAlexaRelay(c.log,{liveUpdates:false,sources:[{id:'main',port:s.port,pin,devices:[{deviceId:'7.8',expectedName:'Kitchen floor'}]}]},c.api);
+  t.after(()=>c.events.emit('shutdown'));
+  await p.start();assert.equal(p.config.liveUpdates,false);assert.equal(s.subscriptions.length,0);
+  assert.equal(validateConfig({}).liveUpdates,true);
+  assert.equal(validateConfig({startupDelay:8}).startupDelay,8);
+  assert.throws(()=>validateConfig({startupDelay:61}),/startupDelay/);
+});
+test('light, occupancy and air quality sensors map valid readings only',()=>{
+  const data=[{aid:2,services:[
+    service('84',8,[ch('6B',9,100,['pr','ev'])]),
+    service('86',10,[ch('71',11,1,['pr','ev'])]),
+    service('8D',12,[ch('95',13,3,['pr','ev'])])
+  ]}];
+  const [lux,occupancy,air]=discover(data);
+  assert.equal(lux.kind,'LightSensor');assert.deepEqual(lux.clusters,{illuminanceMeasurement:{measuredValue:20001}});
+  assert.equal(occupancy.kind,'MotionSensor');assert.deepEqual(occupancy.clusters,{occupancySensing:{occupancy:{occupied:true}}});
+  assert.equal(air.kind,'AirQualitySensor');assert.deepEqual(air.clusters,{airQuality:{airQuality:2}});
+  data[0].services[0].characteristics[0].value=-1;data[0].services[1].characteristics[0].value=2;data[0].services[2].characteristics[0].value=6;
+  assert.deepEqual(discover(data),[]);
+});
+test('native Fan and Fanv2 use safe speed and active state writes, preserve identity',async t=>{
+  const s=await mockServer(t),c=context();
+  s.data=[{aid:3,services:[service('3E',1,[ch('23',2,'Bedroom fan',['pr']),ch('30',3,'FAN-1',['pr'])]),
+    service('B7',8,[ch('B0',9,1),ch('29',10,40)])]}];
+  const p=new LocalAlexaRelay(c.log,{sources:[{id:'main',port:s.port,pin,devices:[{deviceId:'3.8',expectedName:'Bedroom fan'}]}]},c.api);
+  t.after(()=>c.events.emit('shutdown'));
+  await p.start();const d=[...c.definitions.values()][0];
+  assert.equal(d.deviceType,'Fan');
+  assert.equal(d.clusters.fanControl.percentSetting,40);
+  await d.handlers.fanControl.percentSettingChange({percentSetting:75});
+  assert.deepEqual(s.writes.slice(-2),[{aid:3,iid:10,value:75},{aid:3,iid:9,value:1}]);
+  await d.handlers.fanControl.fanModeChange({fanMode:0});
+  assert.deepEqual(s.writes.at(-1),{aid:3,iid:9,value:0});
+  const count=s.writes.length;await assert.rejects(d.handlers.fanControl.percentSettingChange({percentSetting:101}),/Invalid/);
+  assert.equal(s.writes.length,count);
+  await p.scan(p.config.sources[0]);assert.equal(c.state.get(d.UUID+':fanControl').percentCurrent,0);
+  const original=[{aid:4,services:[service('40',8,[ch('25',9,true),ch('29',10,25)])]}];
+  assert.equal(discover(original)[0].fanNumeric,false);
+  original[0].services[0].characteristics[1].perms=['pr'];assert.equal(discover(original).length,0);
+});
+
+test('new colour lights get an explicit advanced profile; existing dimmers retain old Matter kind',async t=>{
+  const s=await mockServer(t),c=context();
+  const colorData=[{aid:2,services:[
+    service('3E',1,[ch('23',2,'Kitchen Lamp',['pr']),ch('30',3,'SN-1',['pr'])]),
+    service('43',8,[ch('25',9,true),ch('8',10,50),ch('13',11,180),ch('2F',12,50),{...ch('CE',13,250),minValue:160,maxValue:450}])
+  ]}];
+  s.data=colorData;
+  const [capable]=discover(colorData);
+  assert.equal(capable.kind,'DimmableLight');
+  assert.equal(capable.advanced.kind,'ExtendedColorLight');
+  assert.equal(capable.advanced.clusters.colorControl.currentHue,127);
+  const oldConfig={sources:[{id:'main',port:s.port,pin,devices:[{deviceId:'2.8',expectedName:'Kitchen Lamp'}]}]};
+  const legacy=new LocalAlexaRelay(c.log,oldConfig,c.api);
+  t.after(()=>c.events.emit('shutdown'));
+  await legacy.start();
+  assert.equal([...c.definitions.values()][0].deviceType,'DimmableLight');
+  const theConfig={sources:[{id:'main',port:s.port,pin,devices:[]}]};
+  const item={port:s.port,bridgeId:mainId,deviceId:'2.8',name:'Kitchen Lamp',lightProfile:'color'};
+  assert.equal(selection.addDevice(theConfig,item),true);
+  assert.equal(theConfig.sources[0].devices[0].lightProfile,'color');
+  const freshContext=context();
+  const advanced=new LocalAlexaRelay(freshContext.log,theConfig,freshContext.api);
+  t.after(()=>freshContext.events.emit('shutdown'));
+  await advanced.start();const d=[...freshContext.definitions.values()][0];
+  assert.equal(d.deviceType,'ExtendedColorLight');
+  await d.handlers.colorControl.moveToHueAndSaturationLogic({hue:127,saturation:254});
+  assert.deepEqual(s.writes.slice(-2),[{aid:2,iid:11,value:180},{aid:2,iid:12,value:100}]);
+  await d.handlers.colorControl.moveToColorTemperatureLogic({colorTemperatureMireds:300});
+  assert.deepEqual(s.writes.at(-1),{aid:2,iid:13,value:300});
+  await advanced.scan(advanced.config.sources[0]);
+  assert.equal(freshContext.state.get(d.UUID+':colorControl').colorMode,2);
+  const count=s.writes.length;
+  await assert.rejects(d.handlers.colorControl.moveToColorTemperatureLogic({colorTemperatureMireds:500}),/bounds/);
+  assert.equal(s.writes.length,count);
+  colorData[0].services[1].characteristics=colorData[0].services[1].characteristics.filter(x=>x.type!=='13'&&x.type!=='2F');
+  assert.equal(discover(colorData)[0].advanced.kind,'ColorTemperatureLight');
+  await advanced.scan(advanced.config.sources[0]);
+  assert.equal(freshContext.state.get(d.UUID+':bridgedDeviceBasicInformation').reachable,false);
+});
+
+test('temperature tiles validate references, duplicate sensors and calibration',()=>{
+  const base={sources:[{id:'main',port:1234,pin}]};
+  const tile={id:'tile1',name:'Room',temperature:{sourceId:'main',deviceId:'2.11',expectedName:'Room temperature'}};
+  assert.equal(validateConfig({...base,tiles:[tile]}).tiles[0].offset,0);
+  assert.throws(()=>validateConfig({...base,tiles:[tile,{...tile,id:'tile2'}]}),/already used/);
+  assert.throws(()=>validateConfig({...base,tiles:[{...tile,offset:30}]}),/calibration/);
+  assert.throws(()=>validateConfig({...base,tiles:[{...tile,temperature:{...tile.temperature,sourceId:'not-approved'}}]}),/configured source/);
+});
+
+function addTileHap(c,storage){
+  const C=Object.fromEntries(['Name','CurrentTemperature','TargetTemperature','CurrentHeatingCoolingState','TargetHeatingCoolingState','TemperatureDisplayUnits','StatusFault','CurrentRelativeHumidity'].map(k=>[k,k]));
+  class Characteristic {
+    setProps(v){this.props=v;return this;}
+    onGet(fn){this.get=fn;return this;}
+    onSet(fn){this.set=fn;return this;}
+    updateValue(v){this.value=v;return this;}
+  }
+  class Service {
+    constructor(){this.chars=new Map();}
+    getCharacteristic(k){if(!this.chars.has(k))this.chars.set(k,new Characteristic());return this.chars.get(k);}
+    setCharacteristic(k,v){this.getCharacteristic(k).updateValue(v);return this;}
+    updateCharacteristic(k,v){return this.setCharacteristic(k,v);}
+    testCharacteristic(k){return this.chars.has(k);}
+    removeCharacteristic(char){for(const [k,v] of this.chars)if(v===char)this.chars.delete(k);}
+  }
+  class Accessory {
+    constructor(name,uuid){this.displayName=name;this.UUID=uuid;this.context={};}
+    getService(){return this.service;}
+    addService(){return this.service=new Service();}
+  }
+  c.api.hap.Characteristic=C;c.api.hap.Service={Thermostat:'Thermostat'};
+  c.api.platformAccessory=Accessory;c.accessories=[];
+  c.api.registerPlatformAccessories=(_p,_pl,items)=>c.accessories.push(...items);
+  c.api.unregisterPlatformAccessories=(_p,_pl,items)=>c.removed.push(...items);
+  c.api.updatePlatformAccessories=()=>{};
+  c.api.user={storagePath:()=>storage};
+  return C;
+}
+
+test('tile-only mode reads separate bridges, calibrates, retains identity, rejects writes and stores history',async t=>{
+  const fs=require('node:fs'),os=require('node:os'),path=require('node:path');
+  const storage=fs.mkdtempSync(path.join(os.tmpdir(),'relay-tiles-'));
+  t.after(()=>fs.rmSync(storage,{recursive:true,force:true}));
+  const temp=await mockServer(t),hum=await mockServer(t),c=context();
+  const C=addTileHap(c,storage);c.api.isMatterEnabled=()=>false;
+  const config={sources:[{id:'temp',port:temp.port,pin},{id:'hum',port:hum.port,pin}],tiles:[{id:'room',name:'Room Tile',temperature:{sourceId:'temp',deviceId:'2.11',expectedName:'Room temperature'},humidity:{sourceId:'hum',deviceId:'2.14',expectedName:'Kitchen Lamp'},offset:1.5,units:'F'}]};
+  const p=new LocalAlexaRelay(c.log,config,c.api);
+  await p.start();
+  try{
+    assert.equal(c.definitions.size,0);assert.equal(c.accessories.length,1);
+    const acc=c.accessories[0],svc=acc.service,read=k=>svc.getCharacteristic(k).get();
+    assert.equal(read(C.CurrentTemperature),21.8);assert.equal(read(C.TargetTemperature),21.8);
+    assert.equal(read(C.CurrentRelativeHumidity),51.3);assert.equal(read(C.TemperatureDisplayUnits),1);assert.equal(read(C.CurrentHeatingCoolingState),0);
+    assert.equal(svc.getCharacteristic(C.StatusFault).value,0);
+    assert.throws(()=>svc.getCharacteristic(C.TargetTemperature).set(25),/Read-only/);
+    assert.throws(()=>svc.getCharacteristic(C.TargetHeatingCoolingState).set(1),/Read-only/);
+    assert.equal(temp.writes.length+hum.writes.length,0);
+    const {readHistory}=require('../lib/tiles');
+    assert.equal(readHistory(storage).room.samples.length,1);
+    temp.fail=true;await p.scan(p.config.sources[0]);
+    assert.throws(()=>read(C.CurrentTemperature),/unavailable/);assert.equal(read(C.CurrentRelativeHumidity),51.3);
+    assert.equal(svc.getCharacteristic(C.StatusFault).value,1);
+    assert.equal(readHistory(storage).room.temperature,21.8);
+    assert.equal(readHistory(storage).room.available,false);
+    temp.fail=false;await p.scan(p.config.sources[0]);assert.equal(read(C.CurrentTemperature),21.8);
+    temp.data[0].services[0].characteristics[1].value='another-serial';
+    await p.scan(p.config.sources[0]);assert.throws(()=>read(C.CurrentTemperature),/unavailable/);
+    assert.equal(c.removed.length,0);
+  }finally{c.events.emit('shutdown');}
+});
+
+test('tile event subscription follows selected sensors even without Alexa exposure',async t=>{
+  const s=await mockServer(t,true),c=context(),C=addTileHap(c);
+  const target=s.data[0].services[2].characteristics[0];target.perms=['pr','ev'];
+  const p=new LocalAlexaRelay(c.log,{sources:[{id:'main',port:s.port,pin,devices:[{deviceId:'2.8',expectedName:'Kitchen Lamp'}]}],tiles:[{id:'living',name:'Tile',temperature:{sourceId:'main',deviceId:'2.11',expectedName:'Room temperature'}}]},c.api);
+  t.after(()=>c.events.emit('shutdown'));
+  await p.start();
+  const wait=async pred=>{for(let i=0;i<100&&!pred();i++)await new Promise(r=>setTimeout(r,20));assert.ok(pred());};
+  await wait(()=>s.subscriptions.some(x=>x.iid===12));
+  assert.equal(c.definitions.size,1);
+  const char=c.accessories[0].service.getCharacteristic(C.CurrentTemperature);
+  target.value=24.6;s.event([{aid:2,iid:12,value:24.6}]);
+  await wait(()=>char.value===24.6);
+  assert.equal(s.writes.length,0);
 });

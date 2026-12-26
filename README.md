@@ -1,27 +1,27 @@
 # Local Alexa Relay for Homebridge
 
-Experimental **v0.2.3**, for Homebridge **2.6.x (or compatible 2.x newer versions)**. No extra cloud service, Alexa skill, account, API key, subscription, or external discovery service. Alexa itself still uses Amazon's services for voice processing and may require internet for setup. Device commands from the Matter bridge are routed locally.
+Experimental **v0.3.0**, for Homebridge **2.6.x (or compatible 2.x newer versions)**. No extra cloud service, Alexa skill, account, API key, subscription, or external discovery service. Alexa itself still uses Amazon's services for voice processing and may require internet for setup. Device commands from the Matter bridge are routed locally.
 
 ## Which devices?
 
-- **Existing Homebridge accessories:** selected lights (on/off or dimming), switches, outlets, temperature/humidity sensors, motion, contact and water leak sensors. Sources must expose their local HAP API and run on this host or an explicitly approved private IPv4 LAN host. Discovers the main bridge and child bridges automatically, including Homebridge Dummy switches.
+- **Existing Homebridge accessories:** selected lights (on/off, dimming, colour and colour temperature), switches, outlets, fans with writable speed, temperature/humidity/light/air-quality sensors, motion, occupancy, contact and water leak sensors. Sources must expose their local HAP API and run on this host or an explicitly approved private IPv4 LAN host. Discovers the main bridge and child bridges automatically, including Homebridge Dummy switches.
 - **Native Apple Home/HomeKit-only devices:** use an optional virtual on/off switch and Apple Home automations. No re-pairing or device reset. This does not import Apple Home's database; a virtual relay is not a direct connection to the accessory.
 - **Native Matter devices:** use the device's existing Apple Home sharing/pairing code to commission it into Alexa directly. No plugin is required.
 
-Alexa's support for individual Matter device types and commissioning may vary by Echo model, region, firmware and account. The bridge is not Matter-certified. Sensors are read-only. Water leak sensors report dry/wet state through Matter’s LeakSensor device type; availability and Alexa routines vary by controller. Polling is not instantaneous, so keep original leak alerts active and do not rely on this experimental bridge as the sole water damage alarm. Colour, thermostats, cameras, security systems, locks, garage doors and media players are not supported by this release. Do not use a virtual relay for safety-critical equipment.
+Alexa's support for individual Matter device types and commissioning may vary by Echo model, region, firmware and account. The bridge is not Matter-certified. Sensors are read-only. Water leak sensors report dry/wet state through Matter’s LeakSensor device type; availability and Alexa routines vary by controller. Polling is not instantaneous, so keep original leak alerts active and do not rely on this experimental bridge as the sole water damage alarm. Real thermostats, window coverings, smoke alarms, cameras, security systems, locks, garage doors and media players are not supported by this release. Colour-capable lights must expose writable brightness and hue/saturation or colour temperature. Fans must expose writable on/active and rotation speed. Air-quality categories are approximate translations of the HomeKit qualitative scale. Do not use a virtual relay for safety-critical equipment.
 
 ## Before installing
 
 1. Back up Homebridge using its UI. Homebridge must be 2.6 or later in the 2.x series, using a supported Node.js version (22.12+, 24 or 26 as allowed by Homebridge).
 2. Check that you have an Alexa Matter-compatible Echo/controller. Keep Alexa and this child's Matter network on the same subnet with working local IPv6 and mDNS. ISP-provided IPv6 is not necessary. If using UniFi, start with both on the same IoT VLAN and no client isolation. Do not open WAN ports or expose any additional ports to the internet.
-3. Use a separate child bridge for this plugin. Enable **Matter** for the child bridge in Homebridge UI. Enable **HomeKit/HAP** as well if you want automation relays. Existing plugins/bridges need not be re-paired.
+3. Use a separate child bridge for this plugin. Enable **Matter** for the child bridge in Homebridge UI. Enable **HomeKit/HAP** as well if you want automation relays or Temperature Tiles. Existing plugins/bridges need not be re-paired.
 
 ## Install
 
 Copy the supplied npm tarball to the Homebridge host, then from the shell in the directory containing it:
 
 ```sh
-npm install --prefix /var/lib/homebridge ./homebridge-local-alexa-relay-0.2.3.tgz
+npm install --prefix /var/lib/homebridge ./homebridge-local-alexa-relay-0.2.4.tgz
 ```
 
 The command above is for the Homebridge Raspberry Pi APT image and should be run as the Homebridge service user in its terminal. Use the administrative install method appropriate for your Homebridge environment (in Docker, install inside the container or use the UI terminal). Restart Homebridge. Locate Local Alexa Relay in Plugins; use its settings form or add its platform configuration to the existing `platforms` array. Do not overwrite your entire config.json.
@@ -81,9 +81,23 @@ For manual setup only:
 4. Restart the plugin child bridge. Each selected device should log `Exposed to Matter`. A mismatch in name or identity is refused, rather than inadvertently controlling a different accessory.
 5. Repeat for additional sources or devices. Do **not** select any devices created by this plugin itself. Keep IDs unchanged across edits.
 
-The plugin polls the local accessory inventory (default every 10 seconds), synchronizes real state to Matter, and revalidates device identity before every write. It does not perform cloud discovery or change any source pairing. Source timeouts retain existing Matter endpoint IDs; source recovery needs no re-pair. HAP write errors are returned to the Matter controller rather than treated as success. Very large bridges may benefit from a longer polling interval (up to 120 seconds).
+The plugin subscribes to readable event-capable characteristics on selected services (enabled by default in v0.2.4). HAP notifications trigger a short coalesced, validated inventory refresh on the already-approved connection. If events are unsupported, rejected, or disconnected, periodic polling (default every 10 seconds) continues and the subscription is retried after a short cooldown. Actual latency varies and brief transitions may be coalesced or missed; keep native notifications for alarms. The plugin synchronizes real state to Matter and revalidates device identity before every write. It does not perform cloud discovery or change any source pairing. Source timeouts retain existing Matter endpoint IDs; source recovery needs no re-pair. HAP write errors are returned to the Matter controller rather than treated as success. Very large bridges may benefit from a longer polling interval (up to 120 seconds).
 
-### Option B — native Apple Home-only accessories
+### Optional Temperature Tiles (v0.3.0)
+
+Create read-only dashboard thermostat tiles in Apple Home using temperature sensors from any discovered local or approved Homebridge host. The feature is inspired by the author's separate [Temperature Tile plugin](https://github.com/knobby888/homebridge-temperature-tile), which remains independent and unchanged.
+
+1. Enable HomeKit/HAP for this plugin's child bridge; enable Matter too if using Alexa. For tiles alone, Matter is optional. Add the HAP bridge to Apple Home if not already paired.
+2. Open plugin settings, approve the required hosts, and refresh. Under **Temperature Tiles**, search and choose a temperature sensor. Optionally select humidity from the same or another bridge.
+3. Add a tile. The original sensor name is the default; edit the name, Celsius calibration offset or display units on the tile card. Save the settings and restart the plugin bridge.
+4. In Apple Home, place the new thermostat tile in the desired room. Apple controls tile appearance; this virtual thermostat never sends heating, cooling or setpoint commands. It reports off mode and mirrors the measured temperature as its target; attempts to change the virtual controls are rejected.
+5. In plugin settings, click **Refresh readings** to view the most recent reading, optional humidity, 24-hour minimum/maximum and up to seven days of local history. Samples are retained every five minutes while the temperature source is reachable. Readings are shown as stale if the source fails or updates stop. History starts fresh if a tile's sensor or calibration changes.
+
+Tiles share discovery, live HAP events and the fallback polling interval with the relay; no additional network services, accounts, API credentials or polling loops are needed. Tile-only sources do not expose any Matter endpoint. To also expose a native temperature or humidity sensor to Alexa, select that sensor separately in Compatible accessories. Native Alexa device support depends on the Echo/controller. Virtual thermostat tiles are HAP-only, not Matter thermostats. A temperature sensor can be used by only one tile. For a sensor replacement, remove and re-add the tile after confirming the new accessory identity. Original Apple Home accessories, Matter IDs and existing relay settings are unchanged. Existing standalone Temperature Tile settings/history are not automatically imported.
+
+Local history is stored in `local-alexa-relay-tiles.json` in the Homebridge storage directory; it contains readings and sensor references but no PINs. It is not uploaded and is included in backups of that directory. The plugin does not change source bridge security settings. For tile-only use, the same approved-host and UI accessory control rules apply.
+
+## Option B — native Apple Home-only accessories
 
 No insecure mode is needed if you use only relays. Enable HomeKit/HAP and Matter for the plugin child bridge. Example:
 
@@ -120,7 +134,21 @@ From Homebridge UI, open the plugin child bridge's Matter pairing section. In Al
 
 Back up Homebridge first. Test 0.2.1 on a development branch or a backed-up installation before publishing to stable. Existing manual selections keep the same UUID derivation and are not migrated automatically. New automatic sources use a stable bridge ID; their port is resolved at runtime. To revert to 0.1.0, restore the pre-upgrade Homebridge configuration and reinstall 0.1.0. Automatic sources introduced by 0.2.0 are not understood by 0.1.0; do not simply downgrade with them still configured. Renaming a previously exposed device is applied on restart, but Alexa may retain its own cached or user-defined name. Duplicate prevention covers selections in this plugin, not endpoints already commissioned through another Matter bridge.
 
+## Live updates and additional profiles
+
+- **Live accessory updates** in settings enables HAP event notifications. No new cloud service, external account, or dependency is required. Logs identify active event subscriptions and polling fallback. The event connection is limited to loopback or the same approved private host and PIN; it registers notifications only, never writes device values. Events use the same plaintext insecure HAP network as existing direct mirroring.
+- **Fallback state refresh interval** controls periodic inventory reconciliation and recovery. **Startup discovery delay** (0–60 seconds; default 0) lets busy plugins initialize before the first source scan.
+- New colour-capable lights selected through the picker use native Matter colour profiles (hue/saturation and/or colour-temperature where supported). Existing selected dimmers remain dimmers to preserve cached device types and IDs. To intentionally change an existing device type, remove that device, save and restart to remove its old endpoint, then select it again and save/restart; this can require rebuilding Alexa routines. Colour changes use immediate HAP writes, not transition fades or XY commands. Hue/saturation and temperature bounds are validated before writes.
+- Native fans expose on/off and percentage control where both HAP Active/On and RotationSpeed are writable. No unsupported auto/smart modes are advertised. Occupancy uses Homebridge's native MotionSensor occupancy device type; lux is logarithmically converted; air quality maps qualitative levels approximately.
+
 ## Changelog
+
+### 0.2.4
+
+- Event-triggered state refresh with bounded TCP event parsing, subscription recovery and periodic polling fallback.
+- Optional startup delay and live-update toggle.
+- Added ambient light, occupancy and air-quality sensors, speed-controllable fans, and explicit colour profiles for new compatible bulbs.
+- Existing device IDs, names, profiles and multi-host approval preserved. Changes verified using HAP simulator sockets and Matter API doubles; real Alexa device support and LAN event delivery still need testing.
 
 ### 0.2.3
 

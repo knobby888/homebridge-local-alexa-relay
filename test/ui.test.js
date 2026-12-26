@@ -128,3 +128,32 @@ test('bulk checklist preserves ticks across searches, drops stale ticks and adds
   assert.equal($('pending-count').textContent,'0 checked');
   $('add').click();await tick();assert.equal(updates,1);
 });
+
+test('temperature tile picker shares source without automatically exposing Matter sensor, preserves source on removal',async t=>{
+  const dom=new JSDOM(fs.readFileSync(path.join(dir,'index.html'),'utf8'),{runScripts:'outside-only'});
+  t.after(()=>dom.window.close());
+  const w=dom.window,$=id=>w.document.getElementById(id);
+  const temp={bridgeId:'AABBCC000001',port:12345,bridgeName:'Main',deviceId:'2.11',name:'Kitchen temperature',kind:'TemperatureSensor'};
+  const hum={bridgeId:'AABBCC000002',port:12346,bridgeName:'Child',deviceId:'3.14',name:'Kitchen humidity',kind:'HumiditySensor'};
+  let saved;
+  w.homebridge={
+    getPluginConfig:async()=>[{platform:'LocalAlexaRelay',sources:[]}],
+    request:async path=>path==='/discover'?{items:[temp,hum],errors:[],bridgeCount:2}: {},
+    updatePluginConfig:async blocks=>{saved=JSON.parse(JSON.stringify(blocks));},
+    disableSaveButton(){},enableSaveButton(){},toast:{error(msg){throw Error(msg);}}
+  };
+  w.eval(fs.readFileSync(path.join(dir,'config.js'),'utf8'));
+  await w.eval(fs.readFileSync(path.join(dir,'settings.js'),'utf8'));
+  $('tile-temp').selectedIndex=1;$('tile-humidity').selectedIndex=1;$('add-tile').click();await tick();
+  assert.equal(saved[0].tiles[0].name,temp.name);
+  assert.equal(saved[0].sources.length,2);
+  assert.equal(saved[0].sources[0].devices.length,0);
+  assert.equal($('tile-temp').options.length,1);
+  $('device').querySelector('input').click();$('add').click();await tick();
+  assert.equal(saved[0].sources[0].devices.length,1);
+  $('selected').querySelector('button').click();await tick();
+  assert.equal(saved[0].sources.length,2);
+  $('tiles').querySelector('button').click();await tick();
+  assert.equal(saved[0].tiles.length,0);
+  assert.equal(saved[0].sources.length,0);
+});

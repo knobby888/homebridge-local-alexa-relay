@@ -1,5 +1,7 @@
 'use strict';
 const hap = require('./lib/hap');
+const {TileManager,validateTiles}=require('./lib/tiles');
+const {subscribe} = require('./lib/events');
 const {normalizeId, resolveBridges} = require('./lib/bridges');
 const {validateHosts, privateHost, validPin} = require('./lib/lan');
 const {discover, toPercent, clamp} = require('./lib/devices');
@@ -39,7 +41,8 @@ function validateConfig(config) {
     for (const d of s.devices || []) {
       const deviceId = clean(d?.deviceId);
       if (!serviceId(deviceId) || devices.has(deviceId) || !clean(d.expectedName)) throw Error('Source ' + id + ': each selected device requires a distinct ID and expected name');
-      devices.set(deviceId, {expectedName: clean(d.expectedName), name: clean(d.name)});
+      if(d.lightProfile !== undefined && d.lightProfile !== 'color') throw Error('Invalid light profile');
+      devices.set(deviceId, {expectedName: clean(d.expectedName), name: clean(d.name), lightProfile:d.lightProfile});
     }
     return {id, bridgeId, host, port:bridgeId ? undefined : s.port, pin:host ? s.pin : bridgeId ? undefined : s.pin, devices, queue:Promise.resolve(), logged:null, lastError:'', last:new Map(), missing:new Set()};
   });
@@ -50,7 +53,9 @@ function validateConfig(config) {
   });
   const pollSeconds = Number(c.pollSeconds ?? 10);
   if (!Number.isFinite(pollSeconds) || pollSeconds < 5 || pollSeconds > 120) throw Error('pollSeconds must be between 5 and 120');
-  return {sources, remoteHosts, relays:relayList, pollMs:pollSeconds * 1000};
+  const startupDelay = Number(c.startupDelay ?? 0);
+  if (!Number.isInteger(startupDelay) || startupDelay < 0 || startupDelay > 60) throw Error('startupDelay must be 0–60 seconds');
+  return {sources, remoteHosts, tiles:validateTiles(c.tiles,sources), relays:relayList, pollMs:pollSeconds * 1000, liveUpdates:c.liveUpdates !== false, startupDelay};
 }
 module.exports.validateConfig = validateConfig;
 
@@ -72,19 +77,21 @@ class LocalAlexaRelay {
     api.on('didFinishLaunching', () => {
       this.start().catch(e => log.error('Startup failed: ' + e.message));
     });
-    api.on('shutdown', () => { this.stopped = true; clearTimeout(this.timer); });
+    api.on('shutdown', () => { this.stopped = true; clearTimeout(this.timer); for (const s of this.config.sources) this.stopEvents(s); this.tiles?.shutdown(); });
   }
   configureAccessory(accessory) { this.hapCache.set(accessory.UUID, accessory); }
   configureMatterAccessory(accessory) { this.matterCache.set(accessory.UUID, accessory); }
   uuid(key) { return this.hap.uuid.generate(PLUGIN + ':' + key); }
   async start() {
-    if (!this.matter || !this.api.isMatterEnabled?.()) {
+    this.matterEnabled=!!(this.matter && this.api.isMatterEnabled?.());
+    if (!this.matterEnabled && !this.config.tiles.length) {
       this.log.error('Matter is disabled. Enable Matter for this plugin bridge and restart. No devices were changed.');
       return;
     }
-    if (this.config.relays.length && this.api.isHapEnabled?.() === false) {
-      this.log.error('HomeKit/HAP is disabled for this bridge. Enable HAP to use Apple Home automation relays.');
-      return;
+    const hapEnabled=this.api.isHapEnabled?.()!==false;
+    if (!hapEnabled && (this.config.relays.length || this.config.tiles.length)) {
+      this.log.error('HomeKit/HAP is disabled for this bridge. Enable HAP to use Apple Home automation relays and temperature tiles.');
+      if(!this.config.tiles.length||!this.matterEnabled)return;
     }
     // Only remove endpoints explicitly absent from configuration. A failed
     // source never causes deletion or re-pairing of an existing endpoint.
@@ -93,13 +100,18 @@ class LocalAlexaRelay {
       for (const id of src.devices.keys()) wanted.add(this.uuid('source:' + src.id + ':' + id));
     }
     const oldMatter = [...this.matterCache.values()].filter(a => !wanted.has(a.UUID));
-    if (oldMatter.length) await this.matter.unregisterPlatformAccessories(PLUGIN, PLATFORM, oldMatter);
+    if (this.matterEnabled && oldMatter.length) await this.matter.unregisterPlatformAccessories(PLUGIN, PLATFORM, oldMatter);
     const wantedRelays = new Set(this.config.relays.map(r => this.uuid('hap-relay:' + r.id)));
+    for(const tile of this.config.tiles)wantedRelays.add(this.uuid('hap-tile:'+tile.id));
     const oldHap = [...this.hapCache.values()].filter(a => !wantedRelays.has(a.UUID));
-    if (oldHap.length) this.api.unregisterPlatformAccessories(PLUGIN, PLATFORM, oldHap);
-    for (const relay of this.config.relays) await this.makeRelay(relay);
+    if (hapEnabled && oldHap.length) this.api.unregisterPlatformAccessories(PLUGIN, PLATFORM, oldHap);
+    if(this.matterEnabled&&hapEnabled)for (const relay of this.config.relays) await this.makeRelay(relay);
+    else if(!this.matterEnabled&&(this.config.relays.length||this.config.sources.some(s=>s.devices.size)))this.log.warn('Matter disabled: only temperature tiles will update.');
+    if(hapEnabled&&this.config.tiles.length){this.tiles=new TileManager(this);this.tiles.setup();}
     this.ready = true;
-    await this.cycle();
+    if (this.config.startupDelay) {
+      this.timer=setTimeout(()=>this.cycle(),this.config.startupDelay*1000);this.timer.unref?.();
+    } else await this.cycle();
   }
   async cycle() {
     if (this.stopped) return;
@@ -189,10 +201,12 @@ class LocalAlexaRelay {
     }
     return {...bridge,pin:source.host && source.pin ? source.pin : bridge.pin};
   }
-  async scan(source, resolved) {
+  async scan(source, resolved, eventConnection) {
     try {
-      const connection = await this.connection(source, resolved);
-      const list = discover(await hap.inventory(connection));
+      const connection = eventConnection || await this.connection(source, resolved);
+      const inventory = await hap.inventory(connection);
+      const list = discover(inventory);
+      this.tiles?.updateSource(source.id,list);
       const summary = list.map(d => d.id + ' = ' + d.name + ' [' + d.kind + ']').join('; ');
       if (source.logged !== summary || source.lastError) {
         this.log.info('Local source ' + source.id + ': ' + (summary || '(no supported accessories)'));
@@ -203,10 +217,20 @@ class LocalAlexaRelay {
       for (const d of list) {
         const selection = source.devices.get(d.id);
         if (!selection || selection.expectedName !== d.name) continue;
-        fresh.set(d.id,d);
+        const selected=selection.lightProfile==='color'?d.advanced:d;
+        if(selected) {
+          const color=selected.clusters.colorControl,previous=source.last.get(d.id)?.clusters.colorControl;
+          if(color&&previous&&color.currentHue!==undefined&&color.colorTemperatureMireds!==undefined) {
+            const hsChanged=color.currentHue!==previous.currentHue||color.currentSaturation!==previous.currentSaturation;
+            const ctChanged=color.colorTemperatureMireds!==previous.colorTemperatureMireds;
+            color.colorMode=source.colorModes?.get(d.id)??(hsChanged?0:ctChanged?2:previous.colorMode);
+          }
+          source.colorModes?.delete(d.id);
+          fresh.set(d.id,selected);
+        }
       }
       source.last = fresh;
-      for (const [id, selection] of source.devices) {
+      if(this.matterEnabled)for (const [id, selection] of source.devices) {
         const uuid = this.uuid('source:' + source.id + ':' + id);
         const d = fresh.get(id);
         if (!d) {
@@ -224,22 +248,78 @@ class LocalAlexaRelay {
           await this.markAvailable(uuid,false);
         }
       }
+      if (!eventConnection) this.configureEvents(source,connection,inventory,list);
     } catch (e) {
+      this.stopEvents(source);
       if (source.lastError !== e.message) this.log.warn('Source ' + source.id + ' unavailable: ' + e.message);
       source.lastError = e.message;
       source.last.clear();
-      for (const id of source.devices.keys()) {
+      this.tiles?.updateSource(source.id,[]);
+      if(this.matterEnabled)for (const id of source.devices.keys()) {
         try { await this.markAvailable(this.uuid('source:' + source.id + ':' + id), false); } catch (err) { this.log.warn('Unable to update reachability: ' + err.message); }
       }
     }
   }
+  stopEvents(source) {
+    const monitor=source.monitor;
+    source.monitor=undefined;
+    clearTimeout(source.eventTimer);
+    source.eventTimer=undefined;
+    monitor?.session?.stop();
+  }
+  configureEvents(source,connection,inventory,list=[]) {
+    if (!this.config.liveUpdates || this.stopped) {this.stopEvents(source);return;}
+    // Subscribe only to readable event-capable characteristics belonging to
+    // selected, currently validated services, never to the entire bridge.
+    const targets=[];
+    for(const a of inventory) for(const svc of a.services || []) {
+      const current=source.last.get(a.aid+'.'+svc.iid);
+      if(!current && !this.tiles?.watches(source.id,a.aid+'.'+svc.iid,list)) continue;
+      for(const ch of svc.characteristics || []) if(ch.perms?.includes('ev') && ch.perms?.includes('pr') && Number.isSafeInteger(ch.iid) && ch.iid>0)
+        targets.push({aid:a.aid,iid:ch.iid});
+    }
+    const key=JSON.stringify([connection.host||'',connection.port,connection.pin,targets.map(x=>x.aid+'.'+x.iid).sort()]);
+    if(source.monitor?.key===key && !source.monitor.session?.closed)return;
+    this.stopEvents(source);
+    if(!targets.length || targets.length>2048 || (source.retryEventsAt||0)>Date.now())return;
+    const monitor={key,session:null,queued:false};
+    source.monitor=monitor;
+    try {
+      const schedule=()=>{
+        if(this.stopped || source.monitor!==monitor || source.eventTimer || monitor.queued)return;
+        source.eventTimer=setTimeout(()=>{
+          source.eventTimer=undefined;
+          monitor.queued=true;
+          this.enqueue(source,async()=>{
+            if(source.monitor===monitor){monitor.dirty=false;await this.scan(source,undefined,connection);}
+          }).catch(()=>{}).finally(()=>{monitor.queued=false;if(monitor.dirty)schedule();});
+        },50);
+        source.eventTimer.unref?.();
+      };
+      monitor.session=subscribe(connection,targets,()=>{
+        monitor.dirty=true;schedule();
+      },reason=>{
+        if(source.monitor!==monitor)return;
+        this.stopEvents(source);
+        source.retryEventsAt=Date.now()+15000;
+        if(source.eventStatus!==reason){source.eventStatus=reason;this.log.info('Source '+source.id+': live events unavailable; using polling');}
+      },()=>{
+        if(source.monitor!==monitor)return;
+        if(source.eventStatus!=='ready'){source.eventStatus='ready';this.log.info('Source '+source.id+': live HAP updates active');}
+      });
+    } catch {
+      this.stopEvents(source);
+      source.retryEventsAt=Date.now()+15000;
+    }
+  }
   handlersFor(source, device, uuid) {
-    if (!device.chars.on) return {};
+    if (!device.chars.on && !device.chars.fanActive) return {};
     const run = callback => this.enqueue(source, async () => {
       // Re-read immediately before a write. Never send a stale IID to an
       // accessory whose identity has changed since the last poll.
       const connection = await this.connection(source);
-      const fresh = discover(await hap.inventory(connection)).find(d => d.id === device.id);
+      const candidate = discover(await hap.inventory(connection)).find(d => d.id === device.id);
+      const fresh = source.devices.get(device.id)?.lightProfile==='color' ? candidate?.advanced : candidate;
       if (!fresh || fresh.kind !== device.kind || fresh.identity !== device.identity ||
           !this.registered.get(uuid) || source.devices.get(device.id)?.expectedName !== fresh.name) {
         throw Error('Selected local device is unavailable or changed');
@@ -250,6 +330,21 @@ class LocalAlexaRelay {
       const entry = this.registered.get(uuid);
       entry.states.clear();
     });
+    if(device.chars.fanActive) {
+      const setPercent=(d,pct)=>{
+        if(!Number.isInteger(pct)||pct<0||pct>100)throw Error('Invalid fan speed');
+        const active=d.fanNumeric?(pct>0?1:0):pct>0;
+        return pct===0?[[d.chars.fanActive,active]]:[[d.chars.fanSpeed,pct],[d.chars.fanActive,active]];
+      };
+      return {fanControl:{
+        percentSettingChange:args=>run(d=>setPercent(d,args?.percentSetting)),
+        fanModeChange:args=>run(d=>{
+          const mode=args?.fanMode;
+          if(![0,1,2,3,4].includes(mode))throw Error('Unsupported fan mode');
+          return setPercent(d,[0,33,66,100,d.clusters.fanControl.percentSetting||100][mode]);
+        })
+      }};
+    }
     const onOff = {
       on: () => run(d => [[d.chars.on,true]]),
       off: () => run(d => [[d.chars.on,false]]),
@@ -273,6 +368,34 @@ class LocalAlexaRelay {
           return [[d.chars.level,toPercent(level)]];
         }),
       };
+    }
+    if(device.chars.hue || device.chars.colorTemp) {
+      handlers.colorControl={};
+      const colorRun=(mode,callback)=>run(d=>{
+        const values=callback(d);
+        if(!source.colorModes)source.colorModes=new Map();
+        source.colorModes.set(d.id,mode);
+        return values;
+      }).catch(e=>{source.colorModes?.delete(device.id);throw e;});
+      const hueValue=(n,enhanced=false)=>{
+        const max=enhanced?65535:254;
+        if(!Number.isInteger(n)||n<0||n>max)throw Error('Invalid hue');
+        return Math.round(n*360/max);
+      };
+      const saturationValue=n=>{
+        if(!Number.isInteger(n)||n<0||n>254)throw Error('Invalid saturation');
+        return Math.round(n*100/254);
+      };
+      if(device.chars.hue){
+        handlers.colorControl.moveToHueAndSaturationLogic=args=>colorRun(0,d=>[[d.chars.hue,hueValue(args?.hue)],[d.chars.saturation,saturationValue(args?.saturation)]]);
+        handlers.colorControl.moveToHueLogic=args=>colorRun(0,d=>[[d.chars.hue,hueValue(args?.targetHue,args?.isEnhancedHue===true)]]);
+        handlers.colorControl.moveToSaturationLogic=args=>colorRun(0,d=>[[d.chars.saturation,saturationValue(args?.targetSaturation)]]);
+      }
+      if(device.chars.colorTemp)handlers.colorControl.moveToColorTemperatureLogic=args=>colorRun(2,d=>{
+        const mired=args?.colorTemperatureMireds,c=d.clusters.colorControl;
+        if(!Number.isInteger(mired)||mired<c.colorTempPhysicalMinMireds||mired>c.colorTempPhysicalMaxMireds)throw Error('Colour temperature outside accessory bounds');
+        return [[d.chars.colorTemp,mired]];
+      });
     }
     return handlers;
   }
