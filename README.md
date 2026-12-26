@@ -1,14 +1,14 @@
 # Local Alexa Relay for Homebridge
 
-Experimental **v0.2.2**, for Homebridge **2.6.x (or compatible 2.x newer versions)**. No extra cloud service, Alexa skill, account, API key, subscription, or external discovery service. Alexa itself still uses Amazon's services for voice processing and may require internet for setup. Device commands from the Matter bridge are routed locally.
+Experimental **v0.2.3**, for Homebridge **2.6.x (or compatible 2.x newer versions)**. No extra cloud service, Alexa skill, account, API key, subscription, or external discovery service. Alexa itself still uses Amazon's services for voice processing and may require internet for setup. Device commands from the Matter bridge are routed locally.
 
 ## Which devices?
 
-- **Existing Homebridge accessories:** selected lights (on/off or dimming), switches, outlets, temperature/humidity sensors, motion and contact sensors. Sources must expose their local HAP API and run on this host or an explicitly approved private IPv4 LAN host. Discovers the main bridge and child bridges automatically, including Homebridge Dummy switches.
+- **Existing Homebridge accessories:** selected lights (on/off or dimming), switches, outlets, temperature/humidity sensors, motion, contact and water leak sensors. Sources must expose their local HAP API and run on this host or an explicitly approved private IPv4 LAN host. Discovers the main bridge and child bridges automatically, including Homebridge Dummy switches.
 - **Native Apple Home/HomeKit-only devices:** use an optional virtual on/off switch and Apple Home automations. No re-pairing or device reset. This does not import Apple Home's database; a virtual relay is not a direct connection to the accessory.
 - **Native Matter devices:** use the device's existing Apple Home sharing/pairing code to commission it into Alexa directly. No plugin is required.
 
-Alexa's support for individual Matter device types and commissioning may vary by Echo model, region, firmware and account. The bridge is not Matter-certified. Sensors are read-only. Colour, thermostats, cameras, security systems, locks, garage doors and media players are not supported by this release. Do not use a virtual relay for safety-critical equipment.
+Alexa's support for individual Matter device types and commissioning may vary by Echo model, region, firmware and account. The bridge is not Matter-certified. Sensors are read-only. Water leak sensors report dry/wet state through Matter’s LeakSensor device type; availability and Alexa routines vary by controller. Polling is not instantaneous, so keep original leak alerts active and do not rely on this experimental bridge as the sole water damage alarm. Colour, thermostats, cameras, security systems, locks, garage doors and media players are not supported by this release. Do not use a virtual relay for safety-critical equipment.
 
 ## Before installing
 
@@ -21,7 +21,7 @@ Alexa's support for individual Matter device types and commissioning may vary by
 Copy the supplied npm tarball to the Homebridge host, then from the shell in the directory containing it:
 
 ```sh
-npm install --prefix /var/lib/homebridge ./homebridge-local-alexa-relay-0.2.2.tgz
+npm install --prefix /var/lib/homebridge ./homebridge-local-alexa-relay-0.2.3.tgz
 ```
 
 The command above is for the Homebridge Raspberry Pi APT image and should be run as the Homebridge service user in its terminal. Use the administrative install method appropriate for your Homebridge environment (in Docker, install inside the container or use the UI terminal). Restart Homebridge. Locate Local Alexa Relay in Plugins; use its settings form or add its platform configuration to the existing `platforms` array. Do not overwrite your entire config.json.
@@ -121,6 +121,12 @@ From Homebridge UI, open the plugin child bridge's Matter pairing section. In Al
 Back up Homebridge first. Test 0.2.1 on a development branch or a backed-up installation before publishing to stable. Existing manual selections keep the same UUID derivation and are not migrated automatically. New automatic sources use a stable bridge ID; their port is resolved at runtime. To revert to 0.1.0, restore the pre-upgrade Homebridge configuration and reinstall 0.1.0. Automatic sources introduced by 0.2.0 are not understood by 0.1.0; do not simply downgrade with them still configured. Renaming a previously exposed device is applied on restart, but Alexa may retain its own cached or user-defined name. Duplicate prevention covers selections in this plugin, not endpoints already commissioned through another Matter bridge.
 
 ## Changelog
+
+### 0.2.3
+
+- Discover HAP LeakSensor services and expose them as native Matter water leak detectors.
+- Synchronize dry/wet state without sending writes to sensors; invalid or unavailable state is not treated as dry.
+- Keep existing selections, names, multi-Pi discovery and bulk selection unchanged.
 
 ### 0.2.2
 

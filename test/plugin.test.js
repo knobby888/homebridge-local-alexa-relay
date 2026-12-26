@@ -33,7 +33,7 @@ function context() {
     on:events.on.bind(events), isMatterEnabled:()=>true,isHapEnabled:()=>true,
     hap:{uuid:{generate:x=>x}},
     matter:{
-      deviceTypes:Object.fromEntries(['DimmableLight','OnOffOutlet','OnOffLight','TemperatureSensor','HumiditySensor','ContactSensor','MotionSensor'].map(x=>[x,x])),
+      deviceTypes:Object.fromEntries(['DimmableLight','OnOffOutlet','OnOffLight','TemperatureSensor','HumiditySensor','ContactSensor','MotionSensor','LeakSensor'].map(x=>[x,x])),
       async registerPlatformAccessories(_p,_pl,items){items.forEach(x=>definitions.set(x.UUID,x));},
       async unregisterPlatformAccessories(_p,_pl,items){removed.push(...items);},
       async updateAccessoryState(uuid,name,attrs){updates.push({uuid,name,attrs});state.set(uuid+':'+name,attrs);}
@@ -387,4 +387,65 @@ test('remote command forwarding and dynamic port recovery use the approved numer
   await assert.rejects(d.handlers.onOff.off(),/unavailable/);
   assert.equal(c.removed.length,0);
   assert.ok(captured.length>0);
+});
+
+function leakFixture(value=0) {
+  return [{aid:7,services:[
+    service('3E',1,[ch('23',2,'Kitchen floor',['pr']),ch('30',3,'LEAK-1',['pr'])]),
+    service('00000083-0000-1000-8000-0026BB765291',8,[
+      ch('00000070-0000-1000-8000-0026BB765291',9,value,['pr','ev'])
+    ])
+  ]}];
+}
+test('native water leak detector maps wet and dry without confusing contact polarity',()=>{
+  for (const [value,expected] of [[0,false],[1,true],[false,false],[true,true]]) {
+    const [device]=discover(leakFixture(value));
+    assert.equal(device.kind,'LeakSensor');
+    assert.equal(device.id,'7.8');
+    assert.deepEqual(device.clusters,{booleanState:{stateValue:expected}});
+    assert.deepEqual(device.chars,{});
+  }
+  for(const value of [null,2,-1,'0','1','wet',NaN]) assert.deepEqual(discover(leakFixture(value)),[]);
+  const missing=leakFixture();missing[0].services[1].characteristics=[];
+  assert.deepEqual(discover(missing),[]);
+  const denied=leakFixture();denied[0].services[1].characteristics[0].status=-70402;
+  assert.deepEqual(discover(denied),[]);
+  const hidden=leakFixture();hidden[0].services[1].hidden=true;
+  assert.deepEqual(discover(hidden),[]);
+});
+test('leak sensor is discoverable on approved remote Pi and searchable by water leak',async t=>{
+  const file=await configFile(t,configFor(12345,12346));
+  const result=await discoverAccessories(file,async()=>[announcement(remoteChild,23456,hostA)],async b=>b.host===hostA?leakFixture():[],[{host:hostA,pin}]);
+  assert.equal(result.items.length,1);
+  const item=result.items[0];
+  assert.equal(item.host,hostA);
+  assert.equal(item.type,'Water leak sensor');
+  assert.equal(item.kind,'LeakSensor');
+  assert.equal(selection.matches(item,'water leak'),true);
+  const config={remoteHosts:[{host:hostA,pin}]};
+  assert.equal(selection.addDevice(config,item),true);
+  assert.equal(config.sources[0].devices[0].expectedName,'Kitchen floor');
+});
+test('selected leak sensor syncs wet/dry, retains last state when unavailable, and never writes',async t=>{
+  const s=await mockServer(t),c=context();
+  s.data=leakFixture(0);
+  const p=new LocalAlexaRelay(c.log,{sources:[{id:'main',port:s.port,pin,devices:[{deviceId:'7.8',expectedName:'Kitchen floor'}]}]},c.api);
+  t.after(()=>c.events.emit('shutdown'));
+  await p.start();
+  assert.equal(c.definitions.size,1);
+  const d=[...c.definitions.values()][0];
+  assert.equal(d.deviceType,'LeakSensor');
+  assert.equal(d.displayName,'Kitchen floor');
+  assert.deepEqual(d.handlers,{});
+  assert.deepEqual(c.state.get(d.UUID+':booleanState'),{stateValue:false});
+  s.data=leakFixture(1);await p.scan(p.config.sources[0]);
+  assert.deepEqual(c.state.get(d.UUID+':booleanState'),{stateValue:true});
+  s.data=leakFixture(null);await p.scan(p.config.sources[0]);
+  assert.deepEqual(c.state.get(d.UUID+':booleanState'),{stateValue:true});
+  assert.equal(c.state.get(d.UUID+':bridgedDeviceBasicInformation').reachable,false);
+  s.data=leakFixture(0);await p.scan(p.config.sources[0]);
+  assert.equal(c.state.get(d.UUID+':bridgedDeviceBasicInformation').reachable,true);
+  assert.deepEqual(c.state.get(d.UUID+':booleanState'),{stateValue:false});
+  assert.equal(s.writes.length,0);
+  assert.equal(c.removed.length,0);
 });
