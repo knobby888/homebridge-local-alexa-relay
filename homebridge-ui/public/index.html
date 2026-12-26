@@ -70,6 +70,11 @@
     <input id="live-updates" type="checkbox" class="form-check-input" />
     <label for="live-updates" class="form-check-label">Live accessory updates (HAP events)</label>
   </div>
+  <div class="form-check mb-3">
+    <input id="command-trace" type="checkbox" class="form-check-input" />
+    <label for="command-trace" class="form-check-label">Diagnostic command tracing (temporary)</label>
+    <p class="small text-muted">Log each command’s accessory name, exact HAP write target and readback. Off by default. Turn off after troubleshooting.</p>
+  </div>
   <div class="form-group mb-3">
     <label for="startup-delay">Startup discovery delay (seconds)</label>
     <input id="startup-delay" class="form-control" type="number" min="0" max="60" step="1" />

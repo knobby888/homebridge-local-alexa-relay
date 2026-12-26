@@ -186,3 +186,20 @@ test('settings open while live discovery is pending; cached accessory preview ca
   $('device').querySelector('input').click();$('add').click();await tick();
   assert.equal(saved[0].sources[1].devices[0].expectedName,'Live Dummy');
 });
+
+test('diagnostic command tracing is disabled by default and can be saved without changing selections',async t=>{
+  const dom=new JSDOM(fs.readFileSync(path.join(dir,'index.html'),'utf8'),{runScripts:'outside-only'});
+  t.after(()=>dom.window.close());
+  const w=dom.window,$=id=>w.document.getElementById(id);
+  const config={platform:'LocalAlexaRelay',sources:[{id:'dummy',port:12345,devices:[{deviceId:'6.9',expectedName:'Bed boost'}]}]};
+  let saved;
+  w.homebridge={getPluginConfig:async()=>[JSON.parse(JSON.stringify(config))],request:async()=>({items:[],errors:[],bridgeCount:0}),updatePluginConfig:async x=>{saved=x;},disableSaveButton(){},enableSaveButton(){},toast:{error(){}}};
+  w.eval(fs.readFileSync(path.join(dir,'config.js'),'utf8'));
+  await w.eval(fs.readFileSync(path.join(dir,'settings.js'),'utf8'));await tick();
+  assert.equal($('command-trace').checked,false);
+  $('command-trace').click();await tick();
+  assert.equal(saved[0].commandTrace,true);
+  assert.equal(JSON.stringify(saved[0].sources),JSON.stringify(config.sources));
+  $('command-trace').click();await tick();
+  assert.equal(saved[0].commandTrace,false);
+});

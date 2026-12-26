@@ -53,7 +53,7 @@ function validateConfig(config) {
   if(!Number.isInteger(sensorPollSeconds)||sensorPollSeconds<5||sensorPollSeconds>120)throw Error('sensorPollSeconds must be between 5 and 120');
   const startupDelay = Number(c.startupDelay ?? 0);
   if (!Number.isInteger(startupDelay) || startupDelay < 0 || startupDelay > 60) throw Error('startupDelay must be 0–60 seconds');
-  return {sources, remoteHosts, pollMs:pollSeconds * 1000, sensorPollMs:sensorPollSeconds*1000, liveUpdates:c.liveUpdates !== false, startupDelay};
+  return {sources, remoteHosts, pollMs:pollSeconds * 1000, sensorPollMs:sensorPollSeconds*1000, liveUpdates:c.liveUpdates !== false, startupDelay, commandTrace:c.commandTrace === true};
 }
 module.exports.validateConfig = validateConfig;
 
@@ -241,12 +241,23 @@ class LocalAlexaRelay {
     },250);
     source.verifyTimer.unref?.();
   }
+  traceCommand(stage,details) {
+    // Whitelist the diagnostic fields at the call sites. Never print PINs,
+    // connection objects, credentials or entire inventories.
+    this.log.info('Command trace '+stage+' '+JSON.stringify(details));
+  }
   recordVerification(source,list) {
     for(const [id,pending] of source.pendingChecks){
       const seen=list.get(id);
       const matched=seen?.identity===pending.identity&&seen.clusters.onOff?.onOff===pending.expected;
       if(matched){source.health.confirmed++;source.health.lastVerification='observed requested switch state';}
       else{source.health.unconfirmed++;source.health.lastVerification='requested state not observed';}
+      if(this.config.commandTrace)this.traceCommand('readback',{
+        source:source.id,deviceId:id,uuid:this.uuid('source:'+source.id+':'+id),
+        name:source.devices.get(id)?.expectedName,observedName:seen?.name??null,
+        expected:pending.expected,actual:seen?.clusters.onOff?.onOff??null,
+        identityMatched:seen?.identity===pending.identity,matched
+      });
       source.pendingChecks.delete(id);
     }
   }
@@ -511,7 +522,10 @@ class LocalAlexaRelay {
     if (!device.chars.on && !device.chars.fanActive) return {};
     const run = callback => this.enqueue(source, async () => {
       const begun=performance.now();
+      const trace=this.config.commandTrace;
+      const traceTarget=trace?{source:source.id,deviceId:device.id,uuid,name:device.name,alias:source.devices.get(device.id)?.name||device.name}:null;
       try {
+      if(trace)this.traceCommand('received',traceTarget);
       // Re-read immediately before a write. Never send a stale IID to an
       // accessory whose identity has changed since the last poll.
       const {connection,inventory,fromCache}=await this.commandInventory(source);
@@ -529,6 +543,7 @@ class LocalAlexaRelay {
         this.rememberRoute(source,connection);
       }
       if (values.length) {
+        if(trace)this.traceCommand('write',{...traceTarget,host:connection.host||'127.0.0.1',port:connection.port,targets:values});
         try { await hap.write(connection,values); }
         catch (error) {
           source.route=undefined;
@@ -540,9 +555,11 @@ class LocalAlexaRelay {
       const entry = this.registered.get(uuid);
       entry.states.clear();
       source.health.successful++;
+      if(trace)this.traceCommand('accepted',traceTarget);
       this.verifyOnNextRead(source,fresh,values);
       } catch(error) {
         source.health.failed++;
+        if(trace)this.traceCommand('failed',traceTarget);
         this.scheduleRecovery(source);
         throw error;
       } finally {source.health.lastCommandAt=Date.now();source.health.lastCommandMs=Math.round((performance.now()-begun)*10)/10;}

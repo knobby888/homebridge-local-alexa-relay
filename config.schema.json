@@ -140,6 +140,11 @@
         "type": "boolean",
         "default": true
       },
+      "commandTrace": {
+        "title": "Diagnostic command tracing (temporary)",
+        "type": "boolean",
+        "default": false
+      },
       "startupDelay": {
         "title": "Startup discovery delay (seconds)",
         "type": "integer",

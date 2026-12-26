@@ -930,3 +930,44 @@ test('Matter readback is diagnostic, and a mismatch retries the local publish on
   assert.equal(c.updates.filter(x=>x.name==='temperatureMeasurement').length,updates+1);
   assert.equal(s.writes.length,0);
 });
+
+test('command tracing disambiguates two bed boost switches without changing the route, and refuses swapped identities',async t=>{
+  const s=await mockServer(t),c=context(),logs=[];
+  c.log.info=message=>logs.push(message);
+  const knobby=namedSwitch('Knobby’s bed boost 30 min')[0],sarah=namedSwitch('Sarah’s bed 30 min boost')[0];
+  knobby.aid=6;sarah.aid=7;
+  for(const a of [knobby,sarah]){a.services[1].iid=9;a.services[1].characteristics[0].iid=10;}
+  s.data=[knobby,sarah];
+  assert.equal(validateConfig({}).commandTrace,false);
+  const p=new LocalAlexaRelay(c.log,{commandTrace:true,liveUpdates:false,sources:[{id:'dummy',port:s.port,pin,devices:[{deviceId:'6.9',expectedName:'Knobby’s bed boost 30 min'},{deviceId:'7.9',expectedName:'Sarah’s bed 30 min boost',name:'Sarah heating'}]}]},c.api);
+  t.after(()=>c.events.emit('shutdown'));
+  await p.start();
+  const k=c.definitions.get(p.uuid('source:dummy:6.9')),v=c.definitions.get(p.uuid('source:dummy:7.9'));
+  assert.notEqual(k.UUID,v.UUID);
+  const traces=stage=>logs.filter(m=>m.startsWith('Command trace '+stage+' ')).map(m=>JSON.parse(m.slice(('Command trace '+stage+' ').length)));
+  await v.handlers.onOff.on();
+  await k.handlers.onOff.on();
+  await p.scan(p.config.sources[0]);
+  assert.deepEqual(s.writes,[{aid:7,iid:10,value:true},{aid:6,iid:10,value:true}]);
+  assert.deepEqual(traces('write').map(x=>[x.name,x.alias,x.deviceId,x.targets[0].aid,x.targets[0].iid]),[
+    ['Sarah’s bed 30 min boost','Sarah heating','7.9',7,10],
+    ['Knobby’s bed boost 30 min','Knobby’s bed boost 30 min','6.9',6,10]
+  ]);
+  assert.equal(traces('write')[0].uuid,v.UUID);
+  assert.equal(traces('accepted').length,2);
+  assert.equal(traces('readback').length,2);
+  assert.ok(traces('readback').every(x=>x.matched&&x.actual===true));
+  assert.ok(!logs.filter(m=>m.startsWith('Command trace')).some(m=>m.includes(pin)));
+  [knobby.aid,sarah.aid]=[sarah.aid,knobby.aid];
+  await assert.rejects(v.handlers.onOff.off(),/changed/);
+  assert.equal(s.writes.length,2);
+  assert.equal(traces('failed').at(-1).deviceId,'7.9');
+  assert.equal(traces('write').length,2);
+  [knobby.aid,sarah.aid]=[sarah.aid,knobby.aid];
+  p.config.commandTrace=false;
+  const before=logs.filter(m=>m.startsWith('Command trace')).length;
+  await k.handlers.onOff.off();
+  await p.scan(p.config.sources[0]);
+  assert.deepEqual(s.writes.at(-1),{aid:6,iid:10,value:false});
+  assert.equal(logs.filter(m=>m.startsWith('Command trace')).length,before);
+});

@@ -246,6 +246,8 @@
     $('sensor-poll').value=config.sensorPollSeconds??5;
     $('sensor-poll').addEventListener('change',()=>{const n=Number($('sensor-poll').value);if(!Number.isInteger(n)||n<5||n>120){$('sensor-poll').value=config.sensorPollSeconds??5;return;}config.sensorPollSeconds=n;change();});
     $('live-updates').checked = config.liveUpdates !== false;
+    $('command-trace').checked = config.commandTrace === true;
+    $('command-trace').addEventListener('change',()=>{config.commandTrace=$('command-trace').checked;change();});
     $('startup-delay').value = config.startupDelay ?? 0;
     $('live-updates').addEventListener('change',()=>{config.liveUpdates=$('live-updates').checked;change();});
     $('startup-delay').addEventListener('change',()=>{const n=Number($('startup-delay').value);if(!Number.isInteger(n)||n<0||n>60){$('startup-delay').value=config.startupDelay??0;return;}config.startupDelay=n;change();});
