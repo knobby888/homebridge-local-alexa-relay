@@ -1,6 +1,16 @@
 # Local Alexa Relay for Homebridge
 
-Experimental **v0.4.7**, for Homebridge **2.6.x (or compatible 2.x newer versions)**. No extra cloud service, Alexa skill, account, API key, subscription, or external discovery service. Alexa itself still uses Amazon's services for voice processing and may require internet for setup. Device commands from the Matter bridge are routed locally.
+Experimental **v0.4.8**, for Homebridge **2.6.x (or compatible 2.x newer versions)**. No extra cloud service, Alexa skill, account, API key, subscription, or external discovery service. Alexa itself still uses Amazon's services for voice processing and may require internet for setup. Device commands from the Matter bridge are routed locally.
+
+## Reliability and safety hardening (v0.4.8)
+
+- Commands must begin their physical write within five seconds of receipt, including any queue wait, discovery and identity validation. A command that expires before sending is rejected rather than executed later. Each source allows at most 64 outstanding commands; overflow is rejected explicitly. A write that has already been sent retains its existing HAP timeout and is never automatically repeated.
+- Health command timing now includes queue wait, and shows the number of pre-send expirations and queue-overflow rejections.
+- Malformed or duplicate accessory, service or characteristic IDs cause an inventory to be rejected before controlling any accessory on that source. Only a valid empty HAP 204 or a complete, unambiguous successful characteristic response acknowledges a write.
+- If the source watchdog detects a stalled refresh, local Health marks readings unavailable and the relay attempts to mark its Matter endpoints unreachable independently of the stalled queue. Per-endpoint reachability updates are serialized and coalesced so a simultaneous validated recovery can restore reachability without competing writes. If Homebridge's own Matter API is stalled, reachability updates may still be delayed; this does not restart Homebridge or replay commands.
+- All 68 automated tests passed, including 2,000 ordered simulated dummy-switch commands, five-second temperature fallback, command deadline, write acknowledgement, duplicate identity and stale-source recovery regressions. These tests are not a guarantee of Alexa, LAN, device or physical alarm availability.
+
+Existing endpoint UUIDs, pairing, sensor refresh intervals, temperature rounding and local-only operation are unchanged. No new configuration is required.
 
 ## Experimental smoke and carbon monoxide monitoring (v0.4.7)
 
@@ -62,7 +72,7 @@ Once the npm release is available, open Homebridge UI → **Plugins**, search fo
 For a local test build only, copy the supplied npm tarball to the Homebridge host, then from the shell in the directory containing it:
 
 ```sh
-npm install --prefix /var/lib/homebridge ./homebridge-local-alexa-relay-0.4.7.tgz
+npm install --prefix /var/lib/homebridge ./homebridge-local-alexa-relay-0.4.8.tgz
 ```
 
 The manual command above is for the Homebridge Raspberry Pi APT image and should be run as the Homebridge service user in its terminal. Manual npm installs can remove packages that are not declared in the target npm dependency tree; back up first and prefer the Homebridge UI for published releases. Use the administrative install method appropriate for your Homebridge environment (in Docker, install inside the container or use the UI terminal). Restart Homebridge. Locate Local Alexa Relay in Plugins; use its settings form or add its platform configuration to the existing `platforms` array. Do not overwrite your entire config.json.

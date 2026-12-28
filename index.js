@@ -12,6 +12,8 @@ const validId = v => /^[a-zA-Z0-9_-]{1,48}$/.test(v);
 const serviceId = v => /^\d+\.\d+$/.test(v);
 const stateKey = x => JSON.stringify(x);
 const ROUTE_TTL_MS = 30000;
+const COMMAND_DEADLINE_MS = 5000;
+const MAX_PENDING_COMMANDS = 64;
 const sameRoute=(a,b)=>a&&b&&(a.host||'')===(b.host||'')&&a.port===b.port&&a.pin===b.pin;
 
 module.exports = api => api.registerPlatform(PLUGIN, PLATFORM, LocalAlexaRelay);
@@ -66,6 +68,8 @@ class LocalAlexaRelay {
     this.matterCache = new Map();
     this.registered = new Map();
     this.cachedAvailability = new Map();
+    this.availabilityTransitions = new Map();
+    this.commandDeadlineMs=COMMAND_DEADLINE_MS;
     this.stopped = false;
     this.timer = undefined;
     this.hap = api.hap;
@@ -245,6 +249,15 @@ class LocalAlexaRelay {
         if(s.health.state!=='stale'&&s.health.state!=='offline'){
           s.health.state='stale';
           this.log.warn('Source '+s.id+' has not completed a refresh; checking connection.');
+          this.recordSensors(s,new Map());
+          this.recordAlarms(s,new Map());
+          // A stalled source queue must not prevent the watchdog from marking
+          // its last known endpoints unavailable. Coalesced reachability
+          // transitions guarantee that recovery can restore the latest state.
+          for(const id of s.devices.keys()){
+            const uuid=this.uuid('source:'+s.id+':'+id);
+            this.markAvailable(uuid,false).catch(e=>this.log.warn('Unable to mark stale device unavailable: '+e.message));
+          }
         }
         // Never start concurrent writes or duplicate queued scans to recover a
         // stalled source. Other sources remain independently scheduled.
@@ -301,13 +314,26 @@ class LocalAlexaRelay {
     return next;
   }
   async markAvailable(uuid, available) {
-    const entry = this.registered.get(uuid);
-    if (!entry && !this.matterCache.has(uuid)) return;
-    if ((entry ? entry.available : this.cachedAvailability.get(uuid)) === available) return;
-    // Generic Matter cluster access is supported by Homebridge 2.6.
-    await this.matter.updateAccessoryState(uuid, 'bridgedDeviceBasicInformation', {reachable: available});
-    if (entry) entry.available = available;
-    else this.cachedAvailability.set(uuid,available);
+    if (!this.registered.has(uuid) && !this.matterCache.has(uuid)) return;
+    // Watchdog and source recovery can race. Serialize reachability per UUID
+    // and coalesce to the latest requested state rather than issuing opposing
+    // Matter updates concurrently.
+    const pending=this.availabilityTransitions.get(uuid);
+    if(pending){pending.desired=available;return pending.promise;}
+    const current=()=>this.registered.has(uuid)?this.registered.get(uuid).available:this.cachedAvailability.get(uuid);
+    if(current()===available)return;
+    const transition={desired:available};
+    transition.promise=Promise.resolve().then(async()=>{
+      try{while(current()!==transition.desired){
+        const wanted=transition.desired;
+        await this.matter.updateAccessoryState(uuid,'bridgedDeviceBasicInformation',{reachable:wanted});
+        const entry=this.registered.get(uuid);
+        if(entry)entry.available=wanted;
+        else this.cachedAvailability.set(uuid,wanted);
+      }}finally{this.availabilityTransitions.delete(uuid);}
+    });
+    this.availabilityTransitions.set(uuid,transition);
+    return transition.promise;
   }
   async sync(uuid, clusters, force = false) {
     const entry = this.registered.get(uuid);
@@ -368,19 +394,22 @@ class LocalAlexaRelay {
     // Event traffic and repeated writes through the cache do not extend its life.
     if(source.bridgeId||source.host)source.route={connection,expires:performance.now()+ROUTE_TTL_MS};
   }
-  async commandInventory(source) {
+  async commandInventory(source,checkFresh=()=>{}) {
     const cached=source.route && source.route.expires>performance.now()?source.route.connection:undefined;
     if(!cached)source.route=undefined;
     let connection=cached||await this.connection(source);
+    checkFresh();
     let inventory;
     try {
       inventory=await hap.inventory(connection);
     } catch (error) {
       source.route=undefined;
       if(!cached)throw error;
+      checkFresh();
       // Rediscover only after an unsuccessful read, before any write is sent.
       // If the route is unchanged, return the original failure instead of retrying.
       const next=await this.connection(source);
+      checkFresh();
       if(sameRoute(connection,next))throw error;
       connection=next;
       inventory=await hap.inventory(connection);
@@ -559,50 +588,77 @@ class LocalAlexaRelay {
   }
   handlersFor(source, device, uuid) {
     if (!device.chars.on && !device.chars.fanActive) return {};
-    const run = callback => this.enqueue(source, async () => {
-      const begun=performance.now();
+    const run = callback => {
+      const received=performance.now();
       const trace=this.config.commandTrace;
       const traceTarget=trace?{source:source.id,deviceId:device.id,uuid,name:device.name,alias:source.devices.get(device.id)?.name||device.name}:null;
-      try {
-      if(trace)this.traceCommand('received',traceTarget);
-      // Re-read immediately before a write. Never send a stale IID to an
-      // accessory whose identity has changed since the last poll.
-      const {connection,inventory,fromCache}=await this.commandInventory(source);
-      const candidate = discover(inventory).find(d => d.id === device.id);
-      const fresh = source.devices.get(device.id)?.lightProfile==='color' ? candidate?.advanced : candidate;
-      if (!fresh || fresh.kind !== device.kind || fresh.identity !== device.identity ||
-          !this.registered.get(uuid) || source.devices.get(device.id)?.expectedName !== fresh.name) {
-        source.route=undefined;
-        throw Error('Selected local device is unavailable or changed');
+      // Cap outstanding commands, including expired requests still waiting
+      // behind a stalled I/O operation. Never silently drop or replay commands.
+      if((source.commandPending||0)>=MAX_PENDING_COMMANDS){
+        source.health.failed++;source.health.queueRejected++;
+        return Promise.reject(Error('Local source command queue is full; try again'));
       }
-      const values = callback(fresh).map(([iid,value]) => ({aid:fresh.aid,iid,value}));
-      if (!fromCache) {
-        // A newly resolved port may invalidate the existing event subscription.
-        if (source.monitor && !sameRoute(source.monitor.connection,connection)) this.stopEvents(source);
-        this.rememberRoute(source,connection);
-      }
-      if (values.length) {
-        if(trace)this.traceCommand('write',{...traceTarget,host:connection.host||'127.0.0.1',port:connection.port,targets:values});
-        try { await hap.write(connection,values); }
-        catch (error) {
+      source.commandPending=(source.commandPending||0)+1;
+      let timer,expired=false,queueMs=null;
+      const deadlineError=Error('Local command expired before sending; try again');
+      const assertFresh=()=>{
+        if(this.stopped)throw Error('Plugin is shutting down');
+        if(expired||performance.now()-received>=this.commandDeadlineMs){expired=true;throw deadlineError;}
+      };
+      // The deadline applies before any physical write. Once a write has
+      // started, its normal HAP timeout applies and it is never retried.
+      const deadline=new Promise((_,reject)=>{
+        timer=setTimeout(()=>{expired=true;reject(deadlineError);},this.commandDeadlineMs);
+        timer.unref?.();
+      });
+      const operation=this.enqueue(source,async()=>{
+        queueMs=performance.now()-received;
+        assertFresh();
+        if(trace)this.traceCommand('received',traceTarget);
+        // Re-read immediately before a write. Never send a stale IID to an
+        // accessory whose identity has changed since the last poll.
+        const {connection,inventory,fromCache}=await this.commandInventory(source,assertFresh);
+        assertFresh();
+        const candidate=discover(inventory).find(d=>d.id===device.id);
+        const fresh=source.devices.get(device.id)?.lightProfile==='color'?candidate?.advanced:candidate;
+        if(!fresh||fresh.kind!==device.kind||fresh.identity!==device.identity||
+            !this.registered.get(uuid)||source.devices.get(device.id)?.expectedName!==fresh.name){
           source.route=undefined;
-          // Never retry a write: a timed-out toggle could already have executed.
-          throw error;
+          throw Error('Selected local device is unavailable or changed');
         }
-      }
-      // Matter handles command state; the next poll reconciles the real state.
-      const entry = this.registered.get(uuid);
-      entry.states.clear();
-      source.health.successful++;
-      if(trace)this.traceCommand('accepted',traceTarget);
-      this.verifyOnNextRead(source,fresh,values);
-      } catch(error) {
+        const values=callback(fresh).map(([iid,value])=>({aid:fresh.aid,iid,value}));
+        if(!fromCache){
+          if(source.monitor&&!sameRoute(source.monitor.connection,connection))this.stopEvents(source);
+          this.rememberRoute(source,connection);
+        }
+        assertFresh();
+        clearTimeout(timer); // no deadline race after physical write starts
+        if(values.length){
+          if(trace)this.traceCommand('write',{...traceTarget,host:connection.host||'127.0.0.1',port:connection.port,targets:values});
+          try{await hap.write(connection,values);}
+          catch(error){source.route=undefined;throw error;}
+        }
+        this.registered.get(uuid).states.clear();
+        source.health.successful++;
+        if(trace)this.traceCommand('accepted',traceTarget);
+        this.verifyOnNextRead(source,fresh,values);
+      });
+      // Keep the bounded queue accounting until its actual operation settles,
+      // even when the caller has already received a timeout.
+      operation.then(()=>source.commandPending--,()=>source.commandPending--);
+      return Promise.race([operation,deadline]).catch(error=>{
         source.health.failed++;
+        if(expired)source.health.expired++;
+        else if(!this.stopped)this.scheduleRecovery(source);
         if(trace)this.traceCommand('failed',traceTarget);
-        this.scheduleRecovery(source);
         throw error;
-      } finally {source.health.lastCommandAt=Date.now();source.health.lastCommandMs=Math.round((performance.now()-begun)*10)/10;}
-    });
+      }).finally(()=>{
+        clearTimeout(timer);
+        source.health.lastCommandAt=Date.now();
+        source.health.lastCommandMs=Math.round((performance.now()-received)*10)/10;
+        source.health.lastQueueMs=Math.round((queueMs??(performance.now()-received))*10)/10;
+      });
+    };
     if(device.chars.fanActive) {
       const setPercent=(d,pct)=>{
         if(!Number.isInteger(pct)||pct<0||pct>100)throw Error('Invalid fan speed');
