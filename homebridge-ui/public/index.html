@@ -55,6 +55,7 @@
     </div>
     <p id="status" class="text-muted small" role="status" aria-live="polite">Looking for local bridges…</p>
     <div id="warnings" role="status" class="small text-warning"></div>
+    <p class="small text-warning">Smoke and CO alarm monitoring is experimental and read-only. Keep original alarms and alerts active; Alexa notifications and routines are not verified.</p>
     <p class="small">Missing a source? <button id="open-network" type="button" class="btn btn-link btn-sm p-0">Check connections</button>.</p>
     <div class="form-group mb-2">
       <label for="search">Search available accessories</label>
@@ -115,6 +116,11 @@
       <label for="sensor-poll">Temperature / humidity refresh (seconds)</label>
       <input id="sensor-poll" class="form-control" type="number" min="5" max="120" step="1" />
       <p class="small text-muted">Only bridges with selected temperature or humidity sensors use the faster interval.</p>
+    </div>
+    <div class="form-check mb-3">
+      <input id="match-homekit-temperature" type="checkbox" class="form-check-input" />
+      <label for="match-homekit-temperature" class="form-check-label">Match HomeKit display (0.5 °C)</label>
+      <p class="small text-muted">Round temperatures sent to Alexa to the nearest 0.5 °C. True source readings remain in Health. Off by default; may help with Alexa's observed update threshold but cannot guarantee its displayed or spoken value.</p>
     </div>
     <div class="form-check mb-3">
       <input id="live-updates" type="checkbox" class="form-check-input" />

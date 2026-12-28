@@ -33,7 +33,7 @@ function context() {
     on:events.on.bind(events), isMatterEnabled:()=>true,isHapEnabled:()=>true,
     hap:{uuid:{generate:x=>x}},
     matter:{
-      deviceTypes:Object.fromEntries(['DimmableLight','OnOffOutlet','OnOffLight','TemperatureSensor','HumiditySensor','ContactSensor','MotionSensor','LeakSensor','Fan','LightSensor','AirQualitySensor','ColorTemperatureLight','ExtendedColorLight'].map(x=>[x,x])),
+      deviceTypes:Object.fromEntries(['DimmableLight','OnOffOutlet','OnOffLight','TemperatureSensor','HumiditySensor','ContactSensor','MotionSensor','LeakSensor','Fan','LightSensor','AirQualitySensor','SmokeSensor','ColorTemperatureLight','ExtendedColorLight'].map(x=>[x,x])),
       async registerPlatformAccessories(_p,_pl,items){items.forEach(x=>definitions.set(x.UUID,x));},
       async unregisterPlatformAccessories(_p,_pl,items){removed.push(...items);},
       async updateAccessoryState(uuid,name,attrs){updates.push({uuid,name,attrs});state.set(uuid+':'+name,attrs);}
@@ -970,4 +970,133 @@ test('command tracing disambiguates two bed boost switches without changing the 
   await p.scan(p.config.sources[0]);
   assert.deepEqual(s.writes.at(-1),{aid:6,iid:10,value:false});
   assert.equal(logs.filter(m=>m.startsWith('Command trace')).length,before);
+});
+
+test('optional HomeKit display mode rounds only Matter temperature, keeps truth and avoids redundant writes',async t=>{
+  const s=await mockServer(t),c=context();
+  c.api.matter.getAccessoryState=async(uuid,cluster)=>c.state.get(uuid+':'+cluster);
+  assert.equal(validateConfig({}).matchHomeKitTemperature,false);
+  assert.equal(validateConfig({matchHomeKitTemperature:true}).matchHomeKitTemperature,true);
+  const p=new LocalAlexaRelay(c.log,{matchHomeKitTemperature:true,liveUpdates:false,sources:[{id:'room',port:s.port,pin,devices:[{deviceId:'2.11',expectedName:'Room temperature'},{deviceId:'2.14',expectedName:'Kitchen Lamp'},{deviceId:'2.8',expectedName:'Kitchen Lamp'}]}]},c.api);
+  t.after(()=>c.events.emit('shutdown'));
+  s.directOverrides.set('2.12',{value:20.1});
+  await p.start();
+  await new Promise(resolve=>setImmediate(resolve));
+  const src=p.config.sources[0],uuid=p.uuid('source:room:2.11'),temp=()=>src.sensorReadings.get('2.11'),count=()=>c.updates.filter(x=>x.uuid===uuid&&x.name==='temperatureMeasurement').length;
+  assert.equal(c.definitions.get(uuid).clusters.temperatureMeasurement.measuredValue,2000);
+  assert.equal(temp().value,20.1);assert.equal(temp().rawValue,20.1);assert.equal(temp().sentValue,20);assert.equal(temp().matterValue,20);
+  assert.equal(c.state.get(p.uuid('source:room:2.14')+':relativeHumidityMeasurement').measuredValue,5134);
+  assert.equal(c.state.get(p.uuid('source:room:2.8')+':onOff').onOff,false);
+  assert.equal(src.last.get('2.11').clusters.temperatureMeasurement.measuredValue,2010);
+  const base=count();
+  // Includes a value whose nearest-hundredth encoding would double-round up.
+  for(const [input,sent] of [[20.2,2000],[20.249,2000],[20.25,2050],[20.7,2050],[20.75,2100],[20.24,2000],[-1.3,-150],[-1.25,-100],[-0.1,0]]){
+    s.directOverrides.set('2.12',{value:input});await p.scan(src);await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(temp().rawValue,input);assert.equal(temp().sentValue,sent/100);assert.equal(temp().matterValue,sent/100);
+    assert.equal(c.state.get(uuid+':temperatureMeasurement').measuredValue,sent);
+  }
+  assert.equal(count(),base+6,'same rounded bucket should not republish, including local readback checks');
+  assert.equal(c.definitions.size,3);assert.equal(c.removed.length,0);assert.equal(s.writes.length,0);
+  // Disabling the option restores exact reporting without changing endpoint UUID.
+  p.config.matchHomeKitTemperature=false;s.directOverrides.set('2.12',{value:20.3});await p.scan(src);await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(temp().value,20.3);assert.equal(temp().sentValue,20.3);assert.equal(temp().matterValue,20.3);
+  assert.equal(c.state.get(uuid+':temperatureMeasurement').measuredValue,2030);
+  assert.equal(c.definitions.size,3);assert.equal(c.removed.length,0);
+});
+
+test('rounding mode retries an incorrect local Matter readback against sent value, not source',async t=>{
+  const s=await mockServer(t),c=context();let wrong=true;
+  c.api.matter.getAccessoryState=async(uuid,cluster)=>wrong?{measuredValue:2025}:c.state.get(uuid+':'+cluster);
+  const p=new LocalAlexaRelay(c.log,{matchHomeKitTemperature:true,liveUpdates:false,sources:[{id:'room',port:s.port,pin,devices:[{deviceId:'2.11',expectedName:'Room temperature'}]}]},c.api);
+  t.after(()=>c.events.emit('shutdown'));await p.start();await new Promise(resolve=>setImmediate(resolve));
+  const src=p.config.sources[0],n=()=>c.updates.filter(x=>x.name==='temperatureMeasurement').length;
+  const before=n();assert.equal(src.sensorReadings.get('2.11').matterValue,20.25);assert.equal(src.sensorReadings.get('2.11').sentValue,20.5);
+  wrong=false;await p.scan(src);await new Promise(resolve=>setImmediate(resolve));assert.equal(n(),before+1);assert.equal(src.sensorReadings.get('2.11').matterValue,20.5);
+  await p.scan(src);assert.equal(n(),before+1);assert.equal(s.writes.length,0);
+});
+
+function alarmFixtures(){
+  return [{aid:8,services:[
+    service('3E',1,[ch('23',2,'X-Sense alarm',['pr']),ch('30',3,'alarm-serial',['pr'])]),
+    service('87',10,[ch('76',11,0,['pr','ev']),ch('23',12,'Smoke detector',['pr']),ch('77',13,0,['pr','ev']),ch('75',14,1,['pr','ev']),ch('79',15,0,['pr','ev'])]),
+    service('7F',20,[ch('69',21,0,['pr','ev']),ch('23',22,'CO detector',['pr'])])
+  ]}];
+}
+test('native alarm discovery reports distinct smoke-only and CO-only features and strict values',()=>{
+  const data=alarmFixtures();
+  const [smoke,co]=discover(data);
+  assert.equal(smoke.kind,'SmokeSensor');assert.equal(co.kind,'SmokeSensor');
+  assert.deepEqual(smoke.clusters.smokeCoAlarm,{smokeState:0,expressedState:0,hardwareFaultAlert:false,batteryAlert:0});
+  assert.deepEqual(co.clusters.smokeCoAlarm,{coState:0,expressedState:0});
+  assert.deepEqual(smoke.chars,{});assert.deepEqual(co.chars,{});
+  const chars=data[0].services[1].characteristics;
+  chars[0].value=1;chars[2].value=1;chars[4].value=1;
+  assert.deepEqual(discover(data)[0].clusters.smokeCoAlarm,{smokeState:2,expressedState:1,hardwareFaultAlert:true,batteryAlert:1});
+  chars[0].value=0;assert.equal(discover(data).length,1,'fault cannot establish all-clear');
+  chars[2].value=0;assert.equal(discover(data)[0].clusters.smokeCoAlarm.expressedState,3);
+  for(const v of [null,undefined,2,'0',-1]){chars[0].value=v;assert.equal(discover(data).length,1);}
+  chars[0].value=0;chars[0].perms=['pw'];assert.equal(discover(data).length,1);
+  data[0].services[2].characteristics[0].value=1;assert.deepEqual(discover(data)[0].clusters.smokeCoAlarm,{coState:2,expressedState:2});
+});
+
+test('alarm direct reads are authoritative, fallback is five seconds, critical state retained on failure, no writes',async t=>{
+  const s=await mockServer(t),c=context();s.data=alarmFixtures();
+  const p=new LocalAlexaRelay(c.log,{liveUpdates:false,pollSeconds:120,sensorPollSeconds:120,sources:[{id:'alarms',port:s.port,pin,devices:[{deviceId:'8.10',expectedName:'Smoke detector'},{deviceId:'8.20',expectedName:'CO detector'}]}]},c.api);
+  t.after(()=>c.events.emit('shutdown'));
+  const src=p.config.sources[0],smoke=p.uuid('source:alarms:8.10'),co=p.uuid('source:alarms:8.20');
+  s.directOverrides.set('8.11',{value:1});
+  await p.start();
+  assert.equal(p.pollPeriod(src),5000);
+  assert.equal(c.definitions.get(smoke).deviceType,'SmokeSensor');
+  assert.deepEqual(c.definitions.get(smoke).handlers,{});
+  assert.deepEqual(c.definitions.get(co).handlers,{});
+  const state=(uuid)=>c.state.get(uuid+':smokeCoAlarm');
+  const reachable=(uuid)=>c.state.get(uuid+':bridgedDeviceBasicInformation').reachable;
+  assert.equal(state(smoke).smokeState,2);assert.equal(state(co).coState,0);
+  assert.ok(s.reads.flat().includes('8.11'));assert.ok(s.reads.flat().includes('8.13'));
+  const count=c.updates.filter(u=>u.name==='smokeCoAlarm').length;
+  await p.scan(src);assert.equal(c.updates.filter(u=>u.name==='smokeCoAlarm').length,count);
+  s.directOverrides.set('8.11',{status:-70402});await p.scan(src);
+  assert.equal(state(smoke).smokeState,2);assert.equal(reachable(smoke),false);assert.equal(src.alarmReadings.get('8.10').detected,true);assert.equal(src.alarmReadings.get('8.10').available,false);
+  s.directOverrides.set('8.11',{value:0});s.directOverrides.set('8.13',{status:-70402});await p.scan(src);
+  assert.equal(state(smoke).smokeState,2);assert.equal(reachable(smoke),false);
+  s.directOverrides.delete('8.13');s.directStatus=404;await p.scan(src);
+  assert.equal(state(smoke).smokeState,2);assert.equal(reachable(smoke),false);
+  await p.scan(src);assert.equal(reachable(smoke),false);
+  src.directReadFallback=undefined;s.directStatus=200;
+  await p.scan(src);assert.equal(state(smoke).smokeState,0);assert.equal(reachable(smoke),true);
+  s.directOverrides.set('8.21',{value:1});await p.scan(src);
+  assert.equal(state(co).coState,2);assert.equal(state(smoke).smokeState,0);
+  s.fail=true;await p.scan(src);assert.equal(state(co).coState,2);assert.equal(reachable(co),false);
+  assert.equal(p.health.snapshot().sources[0].alarms.find(a=>a.kind==='Carbon monoxide alarm').detected,true);
+  assert.equal(s.writes.length,0);assert.equal(c.removed.length,0);
+});
+
+test('native alarm updates via HAP events, no physical alarm commands',async t=>{
+  const s=await mockServer(t,true),c=context();s.data=alarmFixtures();
+  const p=new LocalAlexaRelay(c.log,{sources:[{id:'alarm',port:s.port,pin,devices:[{deviceId:'8.10',expectedName:'Smoke detector'}]}]},c.api);
+  t.after(()=>c.events.emit('shutdown'));
+  await p.start();
+  const wait=async(fn)=>{for(let i=0;i<100&&!fn();i++)await new Promise(r=>setTimeout(r,20));assert.ok(fn());};
+  await wait(()=>s.eventSockets.size>0);
+  const uuid=p.uuid('source:alarm:8.10');
+  s.data[0].services[1].characteristics[0].value=1;s.event([{aid:8,iid:11,value:1}]);
+  await wait(()=>c.state.get(uuid+':smokeCoAlarm')?.smokeState===2);
+  assert.equal(s.writes.length,0);
+  assert.ok(s.subscriptions.some(x=>x.aid===8&&x.iid===11));
+  assert.ok(!s.subscriptions.some(x=>x.aid===8&&x.iid===21));
+});
+
+test('restored alarm unreachable before first valid read and no registration when API unsupported',async t=>{
+  const s=await mockServer(t),c=context();s.data=alarmFixtures();
+  const cfg={liveUpdates:false,sources:[{id:'alarms',port:s.port,pin,devices:[{deviceId:'8.10',expectedName:'Smoke detector'}]}]};
+  const p=new LocalAlexaRelay(c.log,cfg,c.api);t.after(()=>c.events.emit('shutdown'));
+  const uuid=p.uuid('source:alarms:8.10'),d=discover(s.data)[0];
+  p.configureMatterAccessory({UUID:uuid,context:{kind:'SmokeSensor',identity:d.identity}});
+  s.fail=true;await p.start();
+  assert.equal(c.updates[0].attrs.reachable,false);
+  assert.equal(c.definitions.size,0);
+  assert.equal(p.config.sources[0].alarmReadings.get('8.10').detected,null);
+  s.fail=false;delete c.api.matter.deviceTypes.SmokeSensor;await p.scan(p.config.sources[0]);
+  assert.equal(c.definitions.size,0);assert.equal(p.config.sources[0].alarmReadings.get('8.10').available,false);
 });

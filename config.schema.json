@@ -152,6 +152,12 @@
         "maximum": 60,
         "default": 0
       },
+      "matchHomeKitTemperature": {
+        "title": "Match HomeKit display (round temperatures to 0.5 °C)",
+        "type": "boolean",
+        "default": false,
+        "description": "Optional Alexa compatibility workaround. Only published temperature values are rounded; true readings remain visible in Health. Exact reporting is the default."
+      },
       "sensorPollSeconds": {
         "title": "Temperature and humidity fallback refresh (seconds)",
         "type": "integer",

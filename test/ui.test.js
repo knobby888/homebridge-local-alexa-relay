@@ -274,3 +274,31 @@ test('fresh settings open on Connections before finding devices',async t=>{
   assert.equal($('panel-network').hidden,false);
   assert.equal(updates,0);
 });
+
+test('HomeKit temperature setting is opt-in and Health distinguishes raw, sent and readback values',async t=>{
+  const dom=new JSDOM(fs.readFileSync(path.join(dir,'index.html'),'utf8'),{runScripts:'outside-only'});
+  t.after(()=>dom.window.close());
+  const w=dom.window,$=id=>w.document.getElementById(id);
+  const initial={platform:'LocalAlexaRelay',sources:[{id:'test',port:12345,devices:[{deviceId:'2.11',expectedName:'Room temperature'}]}]};
+  const snapshot={updatedAt:Date.now(),ready:true,sources:[{id:'test',host:'Local',state:'online',available:1,selected:1,events:'live',pollSeconds:5,sensors:[{kind:'TemperatureSensor',name:'Room temperature',value:20.3,rawValue:20.3,inventoryValue:20.3,sentValue:20.5,matterValue:20.5,readMode:'direct',available:true,lastAt:Date.now()}]}]};
+  let saved;
+  w.homebridge={getPluginConfig:async()=>[JSON.parse(JSON.stringify(initial))],request:async route=>route==='/health'?snapshot:{items:[],errors:[],bridgeCount:0},updatePluginConfig:async x=>{saved=x;},disableSaveButton(){},enableSaveButton(){},toast:{error(){}}};
+  w.eval(fs.readFileSync(path.join(dir,'config.js'),'utf8'));await w.eval(fs.readFileSync(path.join(dir,'settings.js'),'utf8'));await tick();
+  assert.equal($('match-homekit-temperature').checked,false);
+  $('match-homekit-temperature').click();await tick();assert.equal(saved[0].matchHomeKitTemperature,true);assert.equal(JSON.stringify(saved[0].sources),JSON.stringify(initial.sources));
+  $('tab-health').click();await tick();assert.match($('health').textContent,/Room temperature: 20\.30 °C/);assert.match($('health').textContent,/Sent to Matter: 20\.5 · Matter readback: 20\.5/);assert.doesNotMatch($('health').textContent,/Local Matter value differs/);
+  $('match-homekit-temperature').click();await tick();assert.equal(saved[0].matchHomeKitTemperature,false);
+});
+
+test('experimental alarm health distinguishes current readings from retained unavailable alarm state',async t=>{
+  const dom=new JSDOM(fs.readFileSync(path.join(dir,'index.html'),'utf8'),{runScripts:'outside-only'});
+  t.after(()=>dom.window.close());const w=dom.window,$=id=>w.document.getElementById(id);
+  const now=Date.now(),snapshot={ready:true,updatedAt:now,sources:[{id:'alarms',host:'Local',state:'online',selected:2,available:1,events:'live',pollSeconds:5,alarms:[{name:'Smoke detector',kind:'Smoke alarm',detected:true,available:false,lastAt:now-2000,lowBattery:true},{name:'CO detector',kind:'Carbon monoxide alarm',detected:false,available:true,lastAt:now,lowBattery:null}]}]};
+  w.homebridge={getPluginConfig:async()=>[{platform:'LocalAlexaRelay'}],request:async route=>route==='/health'?snapshot:{items:[],errors:[],bridgeCount:0},updatePluginConfig:async()=>{},disableSaveButton(){},enableSaveButton(){},toast:{error(){}}};
+  w.eval(fs.readFileSync(path.join(dir,'config.js'),'utf8'));await w.eval(fs.readFileSync(path.join(dir,'settings.js'),'utf8'));await tick();
+  $('tab-health').click();await tick();
+  assert.match($('health').textContent,/Smoke detector.*Unavailable — last known: ALARM DETECTED/);
+  assert.match($('health').textContent,/Source reports low battery/);
+  assert.match($('health').textContent,/CO detector.*No alarm reported/);
+  assert.match($('health').textContent,/Battery status not reported/);
+});

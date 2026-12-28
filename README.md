@@ -1,6 +1,18 @@
 # Local Alexa Relay for Homebridge
 
-Experimental **v0.4.5**, for Homebridge **2.6.x (or compatible 2.x newer versions)**. No extra cloud service, Alexa skill, account, API key, subscription, or external discovery service. Alexa itself still uses Amazon's services for voice processing and may require internet for setup. Device commands from the Matter bridge are routed locally.
+Experimental **v0.4.7**, for Homebridge **2.6.x (or compatible 2.x newer versions)**. No extra cloud service, Alexa skill, account, API key, subscription, or external discovery service. Alexa itself still uses Amazon's services for voice processing and may require internet for setup. Device commands from the Matter bridge are routed locally.
+
+## Experimental smoke and carbon monoxide monitoring (v0.4.7)
+
+**Supplementary monitoring only.** This plugin is not a certified life-safety system. Keep your physical smoke and CO alarms, their audible alerts and original manufacturer notifications active. Never depend on Alexa, Homebridge or the relay for emergency alerts.
+
+- Discover compatible HomeKit/HAP Smoke Sensor and Carbon Monoxide Sensor services, including X-Sense accessories if their source plugin exposes them as those service types. Select the desired devices in **Add devices**, save and restart the relay child bridge.
+- Homebridge 2.6's native `SmokeSensor` Matter type uses the Smoke CO Alarm cluster (0x005C), with smoke-only or CO-only capability inferred from the declared state. A combined detector that exposes separate HAP services creates separate Matter endpoints. No fake switches or new HAP endpoints are created.
+- A validated detected value is published as Critical; a validated clear reading is published as Normal. Direct reads, live HAP notifications where supported, and a five-second fallback poll apply to selected alarm sources. This is not a guaranteed alert latency. Failed, invalid or unhealthy clear readings are never converted to a normal alarm reading; the previous Matter alarm state is retained and reachability is marked unavailable. A valid positive detection is not hidden by a concurrent fault. Direct alarm reads are required: no stale inventory fallback. Low battery and fault flags are included when readable on the selected service; absent battery data is unknown, not a verified good battery. Separate battery services, CO concentration, testing and muting are not relayed.
+- **Health** displays the last validated source state, age, low battery (when reported) and availability. After a restart the reading is unknown until validated. Homebridge's native cluster may include mandatory default fields not supplied by the original source; they are not verified health readings.
+- The relay has no alarm mute, silence, test or physical control handlers. The Homebridge 2.6 Matter API is used for state updates; this version does not implement separate Matter alarm event emission. Alexa's discovery, notification and routine support for bridged alarms has **not** been verified on real Echo hardware; local state updates do not guarantee an Alexa notification. Test only with the manufacturer's approved test procedure and do not rely on these experimental features for safety.
+- Development verification: 62 automated regression tests, plus isolated offline registration and state readback using actual Homebridge 2.6.0 / Matter.js 0.18.2, passed. Matter.js warns that a required PowerSource component is absent. Rather than invent a battery or mains profile, this version does not advertise an unverified power source; a strict controller may reject the endpoint. This is a known experimental limitation alongside unverified Alexa notifications and routines.
+- Existing selections, UUIDs, commissioning data, settings and temperature rounding remain unchanged. No npm publication or Github changes are required for local testing.
 
 ## Known issue: Alexa temperature sensor update threshold (standard Alexa and Alexa+)
 
@@ -25,17 +37,17 @@ With Homebridge 2.6.0 and Matter.js 0.18.2, a controlled change from 20.60 °C t
 The outbound Matter reports were decoded from the Homebridge debug log; the small change was transmitted and acknowledged by the subscribed Matter peers. This rules out a 0.5 °C suppression threshold in the diagnostic plugin or Homebridge's outgoing Matter reporting for that test. The evidence strongly suggests a downstream Alexa state-processing, update-filtering or caching issue, but does not identify Amazon's precise implementation or establish that every installation is affected. Amazon has not confirmed the cause or supplied a fix.
 
 - Open Local Alexa Relay settings and select **Refresh health** to compare the direct source value, the value sent to Matter and the local Matter readback.
-- Temperature reporting remains exact; the plugin does not round to 0.5 °C or deliberately delay small updates. Live events and the default five-second temperature/humidity fallback polling are unchanged.
-- Do not apply artificial offsets, inject false readings, repeatedly re-pair accessories or shorten polling to try to bypass a downstream threshold.
+- Exact temperature reporting remains the default. In v0.4.6, the optional **Match HomeKit display (0.5 °C)** setting rounds only the published temperature, so every changed rounded reading differs by at least 0.5 °C. Live events and the default five-second temperature/humidity fallback polling are unchanged. This workaround is not an Amazon bug fix, and Alexa may still cache or filter readings.
+- Do not apply artificial offsets, inject false readings or repeatedly re-pair accessories to try to bypass a downstream threshold. The optional rounding mode deliberately reports a rounded measurement (up to 0.25 °C difference from the source); do not use it where exact values are required.
 - Do not rely on Alexa's displayed or spoken temperature alone for temperature-critical monitoring or automations while this issue is unresolved. Use the original sensor/source monitoring instead.
 
 ## Which devices?
 
-- **Existing Homebridge accessories:** selected lights (on/off, dimming, colour and colour temperature), switches, outlets, fans with writable speed, temperature/humidity/light/air-quality sensors, motion, occupancy, contact and water leak sensors. Sources must expose their local HAP API and run on this host or an explicitly approved private IPv4 LAN host. Discovers the main bridge and child bridges automatically, including Homebridge Dummy switches.
+- **Existing Homebridge accessories:** selected lights (on/off, dimming, colour and colour temperature), switches, outlets, fans with writable speed, temperature/humidity/light/air-quality sensors, motion, occupancy, contact, water leak, smoke and carbon monoxide sensors. Sources must expose their local HAP API and run on this host or an explicitly approved private IPv4 LAN host. Discovers the main bridge and child bridges automatically, including Homebridge Dummy switches.
 - **Native Apple Home/HomeKit-only devices:** use an external [Homebridge Dummy](https://github.com/mpatfield/homebridge-dummy) switch and Apple Home automations. Select the dummy switch in Local Alexa Relay. The plugin does not import Apple Home's database directly.
 - **Native Matter devices:** use the device's existing Apple Home sharing/pairing code to commission it into Alexa directly. No plugin is required.
 
-Alexa's support for individual Matter device types and commissioning may vary by Echo model, region, firmware and account. The bridge is not Matter-certified. Sensors are read-only. Water leak sensors report dry/wet state through Matter’s LeakSensor device type; availability and Alexa routines vary by controller. Polling is not instantaneous, so keep original leak alerts active and do not rely on this experimental bridge as the sole water damage alarm. Thermostats, window coverings, smoke alarms, cameras, security systems, locks, garage doors and media players are not supported by this release. Colour-capable lights must expose writable brightness and hue/saturation or colour temperature. Fans must expose writable on/active and rotation speed. Air-quality categories are approximate translations of the HomeKit qualitative scale. Do not use a virtual relay for safety-critical equipment.
+Alexa's support for individual Matter device types and commissioning may vary by Echo model, region, firmware and account. The bridge is not Matter-certified. Sensors are read-only. Water leak sensors report dry/wet state through Matter’s LeakSensor device type; availability and Alexa routines vary by controller. Polling is not instantaneous, so keep original leak alerts active and do not rely on this experimental bridge as the sole water damage alarm. Thermostats, window coverings, cameras, security systems, locks, garage doors and media players are not supported by this release. Colour-capable lights must expose writable brightness and hue/saturation or colour temperature. Fans must expose writable on/active and rotation speed. Air-quality categories are approximate translations of the HomeKit qualitative scale. Do not use a virtual relay for safety-critical equipment.
 
 ## Before installing
 
@@ -48,7 +60,7 @@ Alexa's support for individual Matter device types and commissioning may vary by
 Copy the supplied npm tarball to the Homebridge host, then from the shell in the directory containing it:
 
 ```sh
-npm install --prefix /var/lib/homebridge ./homebridge-local-alexa-relay-0.4.5.tgz
+npm install --prefix /var/lib/homebridge ./homebridge-local-alexa-relay-0.4.7.tgz
 ```
 
 The command above is for the Homebridge Raspberry Pi APT image and should be run as the Homebridge service user in its terminal. Use the administrative install method appropriate for your Homebridge environment (in Docker, install inside the container or use the UI terminal). Restart Homebridge. Locate Local Alexa Relay in Plugins; use its settings form or add its platform configuration to the existing `platforms` array. Do not overwrite your entire config.json.
@@ -119,9 +131,15 @@ For suspected accessory mapping problems, open **Advanced** in plugin settings a
 
 This diagnostic release does not change routing, device IDs, polling, endpoint registration, or pairing. Trace logging is off by default. If a command operates the wrong heater or other appliance, disconnect the physical loads before testing.
 
+### Match HomeKit display (v0.4.6, optional)
+
+In **Advanced**, enable **Match HomeKit display (0.5 °C)**, save and restart the relay child bridge. This rounds only temperature measurements sent to Matter to the nearest half degree (ties toward the higher value). For example, 20.2 °C becomes 20.0 °C and 20.3 °C becomes 20.5 °C. Changes within the same rounded value do not cause repeated Matter measurement writes. It does not change humidity, source readings, switch handling, polling, endpoint identities or Alexa pairings. Health continues to show exact source readings and separately shows the published and read-back values.
+
+This is a display-compatibility workaround for the observed Alexa update threshold, not guaranteed exact agreement with every HomeKit dashboard or Alexa version. Actual published readings can differ from the source by up to 0.25 °C. Leave the option off for exact reporting or temperature-sensitive automations. Turn it off and restart to restore unrounded reporting. No need to re-pair.
+
 ### Exact sensor readings (v0.4.2)
 
-Selected temperature and humidity sensors are read directly using the source bridge's local HAP characteristic endpoint, including readable health flags. The inventory still validates selected accessory identity. The direct reading is used without offsets, averaging or display rounding; Matter represents values as integers in hundredths of a degree / percent (e.g. 20.25 °C = 2025). Only values finer than Matter's native resolution require nearest-hundredth encoding.
+Selected temperature and humidity sensors are read directly using the source bridge's local HAP characteristic endpoint, including readable health flags. The inventory still validates selected accessory identity. By default the direct reading is used without offsets, averaging or display rounding; Matter represents values as integers in hundredths of a degree / percent (e.g. 20.25 °C = 2025). Only values finer than Matter's native resolution require nearest-hundredth encoding.
 
 **Refresh health** shows the last raw source value, the original inventory value, the read method, the value submitted to Matter, and (where Homebridge provides the API) the local Matter endpoint readback. A confirmed mismatch retries state publication on the next validated scan without physical-device commands. These are local diagnostics, not a reading from the Alexa app. If the source and published value agree but Alexa differs, the controller may be displaying an older or differently formatted reading. Failed direct reads retain the last valid value and mark the sensor unavailable; sources explicitly not supporting direct reads use labelled inventory fallback and retry direct reads after a cooldown. Direct sensor reads have a separate two-second deadline and are not added to the switch command path. Existing settings and endpoint IDs are retained.
 

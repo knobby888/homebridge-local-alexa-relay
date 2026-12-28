@@ -231,14 +231,24 @@
         card.append(el('div','Commands: '+src.successful+' accepted · '+src.failed+' failed · last '+(src.lastCommandMs??'—')+' ms'));
         card.append(el('div','Switch readbacks: '+src.confirmed+' observed · '+src.unconfirmed+' not observed · '+(src.superseded||0)+' superseded · recoveries: '+src.recoveries));
         card.append(el('div','Last verification: '+src.lastVerification,'text-muted'));
+        for(const alarm of src.alarms||[]){
+          const age=alarm.lastAt?Math.max(0,Math.round((Date.now()-alarm.lastAt)/1000)):null;
+          const fresh=!stale&&src.state==='online'&&alarm.available&&age!==null&&age<=15;
+          const state=alarm.detected===true?'ALARM DETECTED':alarm.detected===false?'No alarm reported':'Unknown';
+          card.append(el('div',alarm.name+' ('+alarm.kind+'): '+(fresh?state:'Unavailable — last known: '+state)+(age!==null?' · '+age+'s ago':''),fresh&&alarm.detected===false&&!alarm.fault?'small':'small text-warning font-weight-bold'));
+          if(alarm.fault)card.append(el('div','Source health fault or inactive status.','small text-warning'));
+          if(alarm.lowBattery===true)card.append(el('div','Source reports low battery.','small text-warning'));
+          else if(alarm.lowBattery==null)card.append(el('div','Battery status not reported.','small text-muted'));
+        }
         for(const sensor of src.sensors||[]){
           const age=sensor.lastAt?Math.max(0,Math.round((Date.now()-sensor.lastAt)/1000)):null;
           const value=Number.isFinite(sensor.value)?sensor.value.toFixed(2)+(sensor.kind==='TemperatureSensor'?' °C':'%'):'—';
           const fresh=!stale&&src.state==='online'&&sensor.available&&age!==null&&age<=Math.max(15,2*(src.pollSeconds||5)+5);
           card.append(el('div',sensor.name+': '+value+' · '+(fresh?'last read '+age+'s ago':'stale / unavailable'+(age!==null?' · last read '+age+'s ago':'')),fresh?'small':'small text-warning'));
           const raw=v=>Number.isFinite(v)?String(v):'—';
-          card.append(el('div','Source ('+(sensor.readMode||'unknown')+'): '+raw(sensor.rawValue)+' · Inventory: '+raw(sensor.inventoryValue)+' · Sent to Matter: '+raw(sensor.value)+' · Matter readback: '+raw(sensor.matterValue),'small text-muted'));
-          if(fresh&&Number.isFinite(sensor.matterValue)&&sensor.matterValue!==sensor.value)card.append(el('div','Local Matter value differs; retrying publication on next refresh.','small text-warning'));
+          const sent=sensor.sentValue??sensor.value;
+          card.append(el('div','Source ('+(sensor.readMode||'unknown')+'): '+raw(sensor.rawValue)+' · Inventory: '+raw(sensor.inventoryValue)+' · Sent to Matter: '+raw(sent)+' · Matter readback: '+raw(sensor.matterValue),'small text-muted'));
+          if(fresh&&Number.isFinite(sensor.matterValue)&&sensor.matterValue!==sent)card.append(el('div','Local Matter value differs; retrying publication on next refresh.','small text-warning'));
         }
         list.append(card);
       }
@@ -296,6 +306,8 @@
     $('sensor-poll').value=config.sensorPollSeconds??5;
     $('sensor-poll').addEventListener('change',()=>{const n=Number($('sensor-poll').value);if(!Number.isInteger(n)||n<5||n>120){$('sensor-poll').value=config.sensorPollSeconds??5;return;}config.sensorPollSeconds=n;change();});
     $('live-updates').checked = config.liveUpdates !== false;
+    $('match-homekit-temperature').checked = config.matchHomeKitTemperature === true;
+    $('match-homekit-temperature').addEventListener('change',()=>{config.matchHomeKitTemperature=$('match-homekit-temperature').checked;change();});
     $('command-trace').checked = config.commandTrace === true;
     $('command-trace').addEventListener('change',()=>{config.commandTrace=$('command-trace').checked;change();});
     $('startup-delay').value = config.startupDelay ?? 0;
