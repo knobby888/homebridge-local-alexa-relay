@@ -12,7 +12,7 @@ Experimental **v0.4.7**, for Homebridge **2.6.x (or compatible 2.x newer version
 - **Health** displays the last validated source state, age, low battery (when reported) and availability. After a restart the reading is unknown until validated. Homebridge's native cluster may include mandatory default fields not supplied by the original source; they are not verified health readings.
 - The relay has no alarm mute, silence, test or physical control handlers. The Homebridge 2.6 Matter API is used for state updates; this version does not implement separate Matter alarm event emission. Alexa's discovery, notification and routine support for bridged alarms has **not** been verified on real Echo hardware; local state updates do not guarantee an Alexa notification. Test only with the manufacturer's approved test procedure and do not rely on these experimental features for safety.
 - Development verification: 62 automated regression tests, plus isolated offline registration and state readback using actual Homebridge 2.6.0 / Matter.js 0.18.2, passed. Matter.js warns that a required PowerSource component is absent. Rather than invent a battery or mains profile, this version does not advertise an unverified power source; a strict controller may reject the endpoint. This is a known experimental limitation alongside unverified Alexa notifications and routines.
-- Existing selections, UUIDs, commissioning data, settings and temperature rounding remain unchanged. No npm publication or Github changes are required for local testing.
+- Existing selections, UUIDs, commissioning data, settings and temperature rounding remain unchanged. No npm publication or GitHub changes are required for local testing.
 
 ## Known issue: Alexa temperature sensor update threshold (standard Alexa and Alexa+)
 
@@ -57,13 +57,15 @@ Alexa's support for individual Matter device types and commissioning may vary by
 
 ## Install
 
-Copy the supplied npm tarball to the Homebridge host, then from the shell in the directory containing it:
+Once the npm release is available, open Homebridge UI → **Plugins**, search for `homebridge-local-alexa-relay` and install it. This is the recommended installation method; updates can then be installed in the UI.
+
+For a local test build only, copy the supplied npm tarball to the Homebridge host, then from the shell in the directory containing it:
 
 ```sh
 npm install --prefix /var/lib/homebridge ./homebridge-local-alexa-relay-0.4.7.tgz
 ```
 
-The command above is for the Homebridge Raspberry Pi APT image and should be run as the Homebridge service user in its terminal. Use the administrative install method appropriate for your Homebridge environment (in Docker, install inside the container or use the UI terminal). Restart Homebridge. Locate Local Alexa Relay in Plugins; use its settings form or add its platform configuration to the existing `platforms` array. Do not overwrite your entire config.json.
+The manual command above is for the Homebridge Raspberry Pi APT image and should be run as the Homebridge service user in its terminal. Manual npm installs can remove packages that are not declared in the target npm dependency tree; back up first and prefer the Homebridge UI for published releases. Use the administrative install method appropriate for your Homebridge environment (in Docker, install inside the container or use the UI terminal). Restart Homebridge. Locate Local Alexa Relay in Plugins; use its settings form or add its platform configuration to the existing `platforms` array. Do not overwrite your entire config.json.
 
 ### Mirror your existing Homebridge accessories
 
@@ -246,3 +248,7 @@ npm pack
 This project is experimental, not certified by Apple, Amazon or the CSA. Automated tests use a local HAP simulator, simulated mDNS responses and Matter API doubles. Tests cover legacy behavior, child bridge discovery, selection, duplicates, dummy switches and port changes. A separate v0.1.0 Homebridge 2.6.0 integration test confirmed real HAP light reads/writes, registration of all seven supported Matter service types plus a virtual relay, and persistence of relay state across restart. The test environment required a loopback-only interface shim and could not perform LAN multicast commissioning. Live LAN mDNS, the Homebridge UI host integration, actual Echo/Alexa commissioning and Apple Home automation commissioning for v0.2.1 have not been tested; LAN routing tests use mocked discovery and a loopback HAP simulator. Test on a real Homebridge installation before merging the development branch. No warranty. Never connect a safety-critical appliance to an automation relay.
 
 References: [Homebridge Matter documentation](https://developers.homebridge.io/homebridge/), [Homebridge UI accessory control](https://github.com/homebridge/homebridge-config-ui-x/wiki/Enabling-Accessory-Control), [Homebridge pairing](https://github.com/homebridge/homebridge/wiki/Connecting-Homebridge-To-HomeKit).
+
+## Publishing (maintainers only)
+
+This repository includes a manually triggered, token-free npm Trusted Publishing workflow at `.github/workflows/publish.yml`. Pull requests and pushes to main run tests but do not publish automatically. The initial package release must be published by the npm account owner before configuring the trusted publisher. In npm package settings, authorize GitHub owner `knobby888`, repository `homebridge-local-alexa-relay`, workflow filename `publish.yml`, with permission to publish. The environment field is not required. Subsequent releases require a new version, passing tests, the main branch and an explicit **publish** workflow dispatch. No npm token is stored in GitHub.

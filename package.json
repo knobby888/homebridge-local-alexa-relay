@@ -6,7 +6,6 @@
   "license": "MIT",
   "keywords": [
     "homebridge-plugin",
-    "supports-hap",
     "supports-matter",
     "alexa",
     "matter",
@@ -35,5 +34,17 @@
   },
   "devDependencies": {
     "jsdom": "26.1.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/knobby888/homebridge-local-alexa-relay.git"
+  },
+  "homepage": "https://github.com/knobby888/homebridge-local-alexa-relay#readme",
+  "bugs": {
+    "url": "https://github.com/knobby888/homebridge-local-alexa-relay/issues"
+  },
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
   }
 }
