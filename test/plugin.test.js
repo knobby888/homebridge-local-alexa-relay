@@ -44,7 +44,7 @@ function context() {
 
 async function mockServer(t, live=false) {
   const eventSockets=new Set(), subscriptions=[], reads=[], directOverrides=new Map();
-  let data = fixtures(), fail = false, writes = [], denied = false, directStatus=200;
+  let data = fixtures(), fail = false, writes = [], denied = false, directStatus=200, ack;
   const server = http.createServer((req,res)=>{
     if(req.headers.authorization!==pin){res.writeHead(470).end();return;}
     if(fail){res.writeHead(503).end();return;}
@@ -73,6 +73,7 @@ async function mockServer(t, live=false) {
         }
         writes.push(...values);
         if(denied){res.writeHead(207).end(JSON.stringify({characteristics:values.map(v=>({...v,status:-70402}))}));return;}
+        if(ack){res.writeHead(ack.status).end(ack.body===undefined?undefined:JSON.stringify(ack.body));return;}
         for(const v of values) {
           const c=data.find(a=>a.aid===v.aid)?.services.flatMap(s=>s.characteristics).find(c=>c.iid===v.iid);
           if(c)c.value=v.value;
@@ -86,7 +87,7 @@ async function mockServer(t, live=false) {
   t.after(()=>new Promise(resolve=>{for(const socket of eventSockets)socket.destroy();server.close(resolve);}));
   return {port:server.address().port,pin,writes,subscriptions,eventSockets,reads,directOverrides,set directStatus(v){directStatus=v;},
     event(values){const body=JSON.stringify({characteristics:values});const packet='EVENT/1.0 200 OK\r\nContent-Type: application/hap+json\r\nContent-Length: '+Buffer.byteLength(body)+'\r\n\r\n'+body;for(const socket of eventSockets){socket.write(packet.slice(0,17));socket.write(packet.slice(17));}},
-    get data(){return data},set data(v){data=v},set fail(v){fail=v},set denied(v){denied=v}};
+    get data(){return data},set data(v){data=v},set fail(v){fail=v},set denied(v){denied=v},set ack(v){ack=v}};
 }
 
 test('maps only supported service types and conversions',()=>{
@@ -1099,4 +1100,114 @@ test('restored alarm unreachable before first valid read and no registration whe
   assert.equal(p.config.sources[0].alarmReadings.get('8.10').detected,null);
   s.fail=false;delete c.api.matter.deviceTypes.SmokeSensor;await p.scan(p.config.sources[0]);
   assert.equal(c.definitions.size,0);assert.equal(p.config.sources[0].alarmReadings.get('8.10').available,false);
+});
+
+test('ambiguous HAP inventory is refused before any physical write; recovery preserves endpoint',async t=>{
+  const s=await mockServer(t),c=context();s.data=namedSwitch('Dummy');
+  const p=new LocalAlexaRelay(c.log,{liveUpdates:false,sources:[{id:'dummy',port:s.port,pin,devices:[{deviceId:'2.8',expectedName:'Dummy'}]}]},c.api);
+  t.after(()=>c.events.emit('shutdown'));await p.start();
+  const original=structuredClone(s.data),src=p.config.sources[0],d=[...c.definitions.values()][0];
+  const duplicateAid=[...structuredClone(original),...structuredClone(original)];
+  const duplicateService=structuredClone(original);duplicateService[0].services.push(structuredClone(duplicateService[0].services[1]));
+  const duplicateChar=structuredClone(original);duplicateChar[0].services[1].characteristics.push({...duplicateChar[0].services[1].characteristics[0]});
+  for(const bad of [duplicateAid,duplicateService,duplicateChar]){
+    s.data=bad;
+    await assert.rejects(d.handlers.onOff.on(),/duplicate HAP/);
+    assert.equal(s.writes.length,0);
+    await p.scan(src);
+    assert.equal(c.state.get(d.UUID+':bridgedDeviceBasicInformation').reachable,false);
+  }
+  s.data=original;await p.scan(src);assert.equal(c.state.get(d.UUID+':bridgedDeviceBasicInformation').reachable,true);
+  await d.handlers.onOff.on();assert.equal(s.writes.length,1);assert.equal(c.definitions.size,1);
+});
+
+test('only a 204 or complete unambiguous successful HAP acknowledgement counts as accepted',async t=>{
+  const s=await mockServer(t),c=context();s.data=namedSwitch('Dummy');
+  const p=new LocalAlexaRelay(c.log,{liveUpdates:false,sources:[{id:'dummy',port:s.port,pin,devices:[{deviceId:'2.8',expectedName:'Dummy'}]}]},c.api);
+  t.after(()=>c.events.emit('shutdown'));await p.start();
+  const src=p.config.sources[0],d=[...c.definitions.values()][0];
+  for(const ack of [{status:207},{status:200},{status:207,body:{characteristics:[]}},{status:207,body:{characteristics:[{aid:2,iid:99,status:0}]}},{status:207,body:{characteristics:[{aid:2,iid:9,status:0},{aid:2,iid:9,status:0}]}}]){
+    s.ack=ack;await assert.rejects(d.handlers.onOff.on(),/HAP write response|refused/);
+  }
+  assert.equal(src.health.successful,0);assert.equal(src.health.failed,5);assert.equal(s.writes.length,5,'no automatic retry');
+  s.ack={status:207,body:{characteristics:[{aid:2,iid:9,status:0}]}};
+  await d.handlers.onOff.on();assert.equal(src.health.successful,1);
+  s.ack=undefined;await d.handlers.onOff.off();assert.equal(src.health.successful,2);
+});
+
+test('expired queued commands fail promptly and cannot execute later; bounded queue rejects overflow',async t=>{
+  const s=await mockServer(t),c=context();s.data=namedSwitch('Dummy');
+  const p=new LocalAlexaRelay(c.log,{liveUpdates:false,sources:[{id:'dummy',port:s.port,pin,devices:[{deviceId:'2.8',expectedName:'Dummy'}]}]},c.api);
+  t.after(()=>c.events.emit('shutdown'));await p.start();
+  assert.equal(p.commandDeadlineMs,5000);
+  p.commandDeadlineMs=50;
+  const src=p.config.sources[0],d=[...c.definitions.values()][0];let release;
+  const blocker=p.enqueue(src,()=>new Promise(r=>release=r));
+  await new Promise(r=>setImmediate(r));
+  try{
+    const commands=Array.from({length:64},()=>assert.rejects(d.handlers.onOff.on(),/expired before sending/));
+    await assert.rejects(d.handlers.onOff.on(),/queue is full/);
+    await Promise.all(commands);
+    assert.equal(src.commandPending,64);assert.equal(src.health.expired,64);assert.equal(src.health.queueRejected,1);
+    assert.equal(src.health.failed,65);assert.equal(s.writes.length,0);
+  }finally{release();await blocker;await src.queue;}
+  assert.equal(src.commandPending,0);assert.equal(s.writes.length,0);
+  p.commandDeadlineMs=5000;
+  await d.handlers.onOff.on();assert.equal(s.writes.length,1);
+});
+
+test('command expiring during inventory read cannot write after connection recovers',async t=>{
+  const s=await mockServer(t),c=context();s.data=namedSwitch('Dummy');
+  const p=new LocalAlexaRelay(c.log,{liveUpdates:false,sources:[{id:'dummy',port:s.port,pin,devices:[{deviceId:'2.8',expectedName:'Dummy'}]}]},c.api);
+  t.after(()=>c.events.emit('shutdown'));await p.start();const src=p.config.sources[0],d=[...c.definitions.values()][0];
+  const real=p.commandInventory.bind(p);let release;
+  p.commandInventory=async(...args)=>{await new Promise(r=>release=r);return real(...args);};
+  p.commandDeadlineMs=40;
+  try{
+    await assert.rejects(d.handlers.onOff.on(),/expired before sending/);
+    assert.equal(s.writes.length,0);assert.equal(src.health.expired,1);
+  }finally{release();await src.queue;p.commandInventory=real;}
+  assert.equal(s.writes.length,0);
+  p.commandDeadlineMs=5000;await d.handlers.onOff.on();assert.equal(s.writes.length,1);
+});
+
+test('command timing includes queue wait, and a write already sent is not expired or retried',async t=>{
+  const s=await mockServer(t),c=context();s.data=namedSwitch('Dummy');
+  const p=new LocalAlexaRelay(c.log,{liveUpdates:false,sources:[{id:'dummy',port:s.port,pin,devices:[{deviceId:'2.8',expectedName:'Dummy'}]}]},c.api);
+  t.after(()=>c.events.emit('shutdown'));await p.start();const src=p.config.sources[0],d=[...c.definitions.values()][0];
+  const blocker=p.enqueue(src,()=>new Promise(r=>setTimeout(r,65))); const pending=d.handlers.onOff.on();
+  await blocker;await pending;assert.ok(src.health.lastQueueMs>=50);assert.ok(src.health.lastCommandMs>=src.health.lastQueueMs);
+  const original=hap.write;
+  hap.write=async(...args)=>{await new Promise(r=>setTimeout(r,100));return original(...args);};
+  p.commandDeadlineMs=60;
+  try{await d.handlers.onOff.off();assert.equal(src.health.expired,0);assert.equal(s.writes.length,2);}
+  finally{hap.write=original;}
+});
+
+test('watchdog marks stale devices unavailable and coalesces recovery reachability without racing',async t=>{
+  const s=await mockServer(t),c=context();
+  const p=new LocalAlexaRelay(c.log,{liveUpdates:false,sources:[{id:'main',port:s.port,pin,devices:[{deviceId:'2.8',expectedName:'Kitchen Lamp'},{deviceId:'2.11',expectedName:'Room temperature'}]}]},c.api);
+  t.after(()=>c.events.emit('shutdown'));await p.start();
+  const src=p.config.sources[0],uuid=p.uuid('source:main:2.8'),u=c.api.matter.updateAccessoryState;let release,calls=[],inFlight=0,max=0;
+  c.api.matter.updateAccessoryState=async(id,cluster,attrs)=>{
+    if(id===uuid&&cluster==='bridgedDeviceBasicInformation'){
+      calls.push(attrs.reachable);inFlight++;max=Math.max(max,inFlight);
+      if(!attrs.reachable)await new Promise(r=>release=r);
+      await u(id,cluster,attrs);inFlight--;return;
+    }
+    return u(id,cluster,attrs);
+  };
+  src.pollQueued=true;
+  p.watchdog(Date.now()+60000);await new Promise(r=>setImmediate(r));
+  assert.equal(src.health.state,'stale');assert.equal(src.sensorReadings.get('2.11').available,false);
+  assert.equal(p.health.snapshot().sources[0].available,0);
+  assert.deepEqual(calls,[false]);
+  const recovery=p.scan(src);
+  try{
+    for(let i=0;i<100&&p.availabilityTransitions.get(uuid)?.desired!==true;i++)await new Promise(r=>setTimeout(r,5));
+    assert.equal(p.availabilityTransitions.get(uuid)?.desired,true);
+  }finally{release();await recovery;src.pollQueued=false;}
+  assert.deepEqual(calls,[false,true]);assert.equal(max,1);
+  assert.equal(src.health.state,'online');assert.equal(src.sensorReadings.get('2.11').available,true);
+  assert.equal(c.state.get(uuid+':bridgedDeviceBasicInformation').reachable,true);
 });
