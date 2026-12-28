@@ -229,6 +229,7 @@
         card.append(el('div',status+' · '+src.available+'/'+src.selected+' available · '+src.events+' events'));
         card.append(el('div','Last refresh: '+(src.lastScanAt?new Date(src.lastScanAt).toLocaleTimeString():'—')+' · '+(src.scanMs??'—')+' ms'));
         card.append(el('div','Commands: '+src.successful+' accepted · '+src.failed+' failed · last '+(src.lastCommandMs??'—')+' ms'));
+        if(src.lastQueueMs!=null||src.expired||src.queueRejected)card.append(el('div','Queue wait: '+(src.lastQueueMs??'—')+' ms · '+(src.expired||0)+' expired before send · '+(src.queueRejected||0)+' queue full','small text-muted'));
         card.append(el('div','Switch readbacks: '+src.confirmed+' observed · '+src.unconfirmed+' not observed · '+(src.superseded||0)+' superseded · recoveries: '+src.recoveries));
         card.append(el('div','Last verification: '+src.lastVerification,'text-muted'));
         for(const alarm of src.alarms||[]){
