@@ -1,0 +1,95 @@
+name: Test and publish Local Alexa Relay
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      action:
+        description: 'Test only or explicitly publish a new version to npm'
+        required: true
+        type: choice
+        default: test
+        options:
+          - test
+          - publish
+
+permissions:
+  contents: read
+
+concurrency:
+  group: local-alexa-relay-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - run: npm run check
+      - run: npm test
+      - name: Validate npm package
+        run: |
+          npm pack --dry-run --json > "$RUNNER_TEMP/relay-pack.json"
+          node - "$RUNNER_TEMP/relay-pack.json" <<'NODE'
+          const fs = require('node:fs');
+          const p = require('./package.json');
+          const [pack] = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
+          if (p.name !== 'homebridge-local-alexa-relay' || pack.name !== p.name || pack.version !== p.version ||
+              p.repository.url !== 'git+https://github.com/knobby888/homebridge-local-alexa-relay.git' ||
+              !p.keywords.includes('homebridge-plugin')) throw Error('Incorrect package identity');
+          for (const path of ['index.js','README.md','LICENSE','config.schema.json','homebridge-ui/server.js','homebridge-ui/public/index.html','homebridge-ui/public/settings.js','lib/devices.js']) {
+            if (!pack.files.some(f => f.path === path)) throw Error('Missing required file: '+path);
+          }
+          NODE
+
+  publish:
+    needs: test
+    if: github.event_name == 'workflow_dispatch' && inputs.action == 'publish' && github.ref == 'refs/heads/main' && github.repository == 'knobby888/homebridge-local-alexa-relay'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Install OIDC-compatible npm
+        run: npm install --global npm@11.21.3
+      - name: Ensure a newer stable version
+        run: |
+          npm view homebridge-local-alexa-relay dist-tags.latest --prefer-online > "$RUNNER_TEMP/relay-latest"
+          node - "$RUNNER_TEMP/relay-latest" <<'NODE'
+          const fs = require('node:fs');
+          const {name,version}=require('./package.json');
+          const latest=fs.readFileSync(process.argv[2],'utf8').trim();
+          const stable=/^\d+\.\d+\.\d+$/;
+          if (name !== 'homebridge-local-alexa-relay' || !stable.test(version) || !stable.test(latest)) throw Error('Only stable numbered versions of the official existing package may be published');
+          const a=version.split('.').map(Number), b=latest.split('.').map(Number);
+          const first=a.findIndex((v,i)=>v!==b[i]);
+          if (first<0 || a[first]<b[first]) throw Error('Bump the package version before publishing');
+          NODE
+      - name: Publish using npm trusted publishing
+        run: |
+          unset NODE_AUTH_TOKEN NPM_TOKEN
+          export NPM_CONFIG_USERCONFIG="$RUNNER_TEMP/relay-oidc.npmrc"
+          printf 'registry=https://registry.npmjs.org/\n' > "$NPM_CONFIG_USERCONFIG"
+          npm publish --access public --tag latest --registry https://registry.npmjs.org/
+      - name: Verify published version
+        run: |
+          version=$(node -p "require('./package.json').version")
+          for attempt in $(seq 1 24); do
+            latest=$(npm view homebridge-local-alexa-relay dist-tags.latest --prefer-online || true)
+            if [ "$latest" = "$version" ]; then exit 0; fi
+            sleep 5
+          done
+          echo 'Publication accepted but npm latest could not be verified.'
+          exit 1

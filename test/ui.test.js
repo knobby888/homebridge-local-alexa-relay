@@ -71,6 +71,7 @@ test('UI approves a discovered Pi, searches remote devices and configures a manu
   assert.equal(saved[0].remoteHosts[0].host,host);
   assert.equal(requests.at(-1).remoteHosts[0].pin,pin);
   assert.equal($('host-pin').value,'');
+  assert.match($('approved-hosts').textContent,/1 compatible accessory found/);
   $('search').value='main pi dummy';$('search').dispatchEvent(new w.Event('input'));
   assert.match($('device').textContent,/Main Pi/);
   $('device').querySelector('input').click();$('add').click();await tick();
@@ -82,6 +83,7 @@ test('UI approves a discovered Pi, searches remote devices and configures a manu
   [...section.querySelectorAll('button')].find(b=>b.textContent.includes('manual port')).click();await tick();
   assert.equal(saved[0].remoteHosts[0].bridges[0].pin,'111-22-333');
   assert.equal(saved[0].remoteHosts[0].bridges[0].bridgeId,candidate.bridgeId);
+  assert.match($('approved-hosts').textContent,/Refresh to check changes/);
   assert.equal(saved[0].sources.length,1);
 });
 
@@ -202,4 +204,101 @@ test('diagnostic command tracing is disabled by default and can be saved without
   assert.equal(JSON.stringify(saved[0].sources),JSON.stringify(config.sources));
   $('command-trace').click();await tick();
   assert.equal(saved[0].commandTrace,false);
+});
+
+test('tidy settings tabs, selected search, health on demand and collapsed host overrides preserve configuration',async t=>{
+  const dom=new JSDOM(fs.readFileSync(path.join(dir,'index.html'),'utf8'),{runScripts:'outside-only'});
+  t.after(()=>dom.window.close());
+  const w=dom.window,$=id=>w.document.getElementById(id);
+  const initial={platform:'LocalAlexaRelay',name:'Custom relay',pollSeconds:15,sensorPollSeconds:8,commandTrace:true,liveUpdates:false,startupDelay:3,_bridge:{username:'AA:BB:CC:00:00:03'},remoteHosts:[{host:'192.168.10.20',pin:'234-56-789',bridges:[{port:12345,pin:'111-22-333'}]}],sources:[{id:'dummy',host:'192.168.10.20',port:12345,pin:'234-56-789',devices:[{deviceId:'6.9',expectedName:'Bed boost',name:'Daniel Bed'},{deviceId:'7.9',expectedName:'Other switch',name:''}]}]};
+  let updates=0,healthRequests=0,discoveries=0;
+  const snapshot={updatedAt:Date.now(),ready:true,sources:[]};
+  w.homebridge={getPluginConfig:async()=>[JSON.parse(JSON.stringify(initial))],request:async route=>{
+    if(route==='/health'){healthRequests++;return snapshot;}
+    if(route==='/discover')discoveries++;
+    return {items:[],errors:[],bridgeCount:0};
+  },updatePluginConfig:async()=>{updates++;},disableSaveButton(){},enableSaveButton(){},toast:{error(){}}};
+  w.eval(fs.readFileSync(path.join(dir,'config.js'),'utf8'));
+  await w.eval(fs.readFileSync(path.join(dir,'settings.js'),'utf8'));await tick();
+  const active=()=>[...w.document.querySelectorAll('[role=tabpanel]')].filter(p=>!p.hidden).map(p=>p.id);
+  assert.deepEqual(active(),['panel-selected']);
+  assert.equal($('nav-count').textContent,'(2)');
+  assert.equal(healthRequests,0);
+  assert.equal(discoveries,1);
+  $('selected-search').value='Daniel';
+  $('selected-search').dispatchEvent(new w.Event('input'));
+  assert.equal($('selected').querySelectorAll('input').length,1);
+  assert.match($('selected').textContent,/Bed boost.*Alexa name/);
+  assert.equal($('count').textContent,'(2)');
+  $('selected-search').value='absent';$('selected-search').dispatchEvent(new w.Event('input'));
+  assert.match($('selected').textContent,/No selected accessories match/);
+  $('tab-network').click();
+  assert.deepEqual(active(),['panel-network']);
+  assert.equal($('approved-hosts').querySelector('details').open,false);
+  assert.match($('approved-hosts').textContent,/Manual ports \/ bridge PINs \(1\)/);
+  $('refresh-hosts').click();await tick();assert.equal(discoveries,2);
+  $('tab-health').click();await tick();
+  assert.deepEqual(active(),['panel-health']);assert.equal(healthRequests,1);
+  assert.match($('health').textContent,/Relay running/);
+  $('tab-health').dispatchEvent(new w.KeyboardEvent('keydown',{key:'ArrowRight',bubbles:true}));
+  assert.deepEqual(active(),['panel-advanced']);
+  assert.equal($('platform-name').value,'Custom relay');
+  assert.equal($('poll').value,'15');
+  assert.equal($('sensor-poll').value,'8');
+  assert.equal($('command-trace').checked,true);
+  assert.equal($('live-updates').checked,false);
+  assert.equal($('startup-delay').value,'3');
+  $('tab-add').click();$('open-selected').click();
+  assert.deepEqual(active(),['panel-selected']);
+  assert.equal(updates,0,'navigation and search must never save settings');
+});
+
+test('fresh settings open on Connections before finding devices',async t=>{
+  const dom=new JSDOM(fs.readFileSync(path.join(dir,'index.html'),'utf8'),{runScripts:'outside-only'});
+  t.after(()=>dom.window.close());
+  const w=dom.window,$=id=>w.document.getElementById(id);
+  let updates=0;
+  w.homebridge={getPluginConfig:async()=>[],request:async()=>({items:[],errors:[],bridgeCount:0}),updatePluginConfig:async()=>{updates++;},disableSaveButton(){},enableSaveButton(){},toast:{error(){}}};
+  w.eval(fs.readFileSync(path.join(dir,'config.js'),'utf8'));
+  await w.eval(fs.readFileSync(path.join(dir,'settings.js'),'utf8'));await tick();
+  assert.equal($('panel-network').hidden,false);
+  assert.equal($('panel-add').hidden,true);
+  assert.equal($('panel-selected').hidden,true);
+  assert.match($('local-connection-status').textContent,/No compatible accessories found/);
+  assert.match($('approved-hosts').textContent,/No remote hosts approved/);
+  assert.equal(w.document.querySelector('[role=tab]').id,'tab-network');
+  $('connections-next').click();
+  assert.equal($('panel-add').hidden,false);
+  assert.equal($('panel-network').hidden,true);
+  $('open-network').click();
+  assert.equal($('panel-network').hidden,false);
+  assert.equal(updates,0);
+});
+
+test('HomeKit temperature setting is opt-in and Health distinguishes raw, sent and readback values',async t=>{
+  const dom=new JSDOM(fs.readFileSync(path.join(dir,'index.html'),'utf8'),{runScripts:'outside-only'});
+  t.after(()=>dom.window.close());
+  const w=dom.window,$=id=>w.document.getElementById(id);
+  const initial={platform:'LocalAlexaRelay',sources:[{id:'test',port:12345,devices:[{deviceId:'2.11',expectedName:'Room temperature'}]}]};
+  const snapshot={updatedAt:Date.now(),ready:true,sources:[{id:'test',host:'Local',state:'online',available:1,selected:1,events:'live',pollSeconds:5,sensors:[{kind:'TemperatureSensor',name:'Room temperature',value:20.3,rawValue:20.3,inventoryValue:20.3,sentValue:20.5,matterValue:20.5,readMode:'direct',available:true,lastAt:Date.now()}]}]};
+  let saved;
+  w.homebridge={getPluginConfig:async()=>[JSON.parse(JSON.stringify(initial))],request:async route=>route==='/health'?snapshot:{items:[],errors:[],bridgeCount:0},updatePluginConfig:async x=>{saved=x;},disableSaveButton(){},enableSaveButton(){},toast:{error(){}}};
+  w.eval(fs.readFileSync(path.join(dir,'config.js'),'utf8'));await w.eval(fs.readFileSync(path.join(dir,'settings.js'),'utf8'));await tick();
+  assert.equal($('match-homekit-temperature').checked,false);
+  $('match-homekit-temperature').click();await tick();assert.equal(saved[0].matchHomeKitTemperature,true);assert.equal(JSON.stringify(saved[0].sources),JSON.stringify(initial.sources));
+  $('tab-health').click();await tick();assert.match($('health').textContent,/Room temperature: 20\.30 °C/);assert.match($('health').textContent,/Sent to Matter: 20\.5 · Matter readback: 20\.5/);assert.doesNotMatch($('health').textContent,/Local Matter value differs/);
+  $('match-homekit-temperature').click();await tick();assert.equal(saved[0].matchHomeKitTemperature,false);
+});
+
+test('experimental alarm health distinguishes current readings from retained unavailable alarm state',async t=>{
+  const dom=new JSDOM(fs.readFileSync(path.join(dir,'index.html'),'utf8'),{runScripts:'outside-only'});
+  t.after(()=>dom.window.close());const w=dom.window,$=id=>w.document.getElementById(id);
+  const now=Date.now(),snapshot={ready:true,updatedAt:now,sources:[{id:'alarms',host:'Local',state:'online',selected:2,available:1,events:'live',pollSeconds:5,alarms:[{name:'Smoke detector',kind:'Smoke alarm',detected:true,available:false,lastAt:now-2000,lowBattery:true},{name:'CO detector',kind:'Carbon monoxide alarm',detected:false,available:true,lastAt:now,lowBattery:null}]}]};
+  w.homebridge={getPluginConfig:async()=>[{platform:'LocalAlexaRelay'}],request:async route=>route==='/health'?snapshot:{items:[],errors:[],bridgeCount:0},updatePluginConfig:async()=>{},disableSaveButton(){},enableSaveButton(){},toast:{error(){}}};
+  w.eval(fs.readFileSync(path.join(dir,'config.js'),'utf8'));await w.eval(fs.readFileSync(path.join(dir,'settings.js'),'utf8'));await tick();
+  $('tab-health').click();await tick();
+  assert.match($('health').textContent,/Smoke detector.*Unavailable — last known: ALARM DETECTED/);
+  assert.match($('health').textContent,/Source reports low battery/);
+  assert.match($('health').textContent,/CO detector.*No alarm reported/);
+  assert.match($('health').textContent,/Battery status not reported/);
 });
